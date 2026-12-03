@@ -19,7 +19,7 @@ representation.
 | `BigInt` *(since 0.15.4)* | `cratestack::BigInt` (wraps `i64`) | `BIGINT` | A decimal **string** on the wire. See [`BigInt`](#bigint). |
 | `Float`    | `f64`                            | `DOUBLE PRECISION`| Avoid for money — use `Decimal`.                       |
 | `Boolean`  | `bool`                           | `BOOLEAN`         |                                                        |
-| `DateTime` | `chrono::DateTime<chrono::Utc>`  | `TIMESTAMPTZ`     |                                                        |
+| `DateTime` | `cratestack::DateTime` (wraps `jiff::Timestamp`) | `TIMESTAMPTZ` | RFC 3339 text on the wire. Was `chrono::DateTime<chrono::Utc>` before the next release. See [`DateTime`](#datetime). |
 | `Decimal`  | `cratestack::Decimal`            | `NUMERIC`         | See backend selection below.                           |
 | `Json`     | `cratestack::Json<cratestack::Value>` | `JSONB`      |                                                        |
 | `Bytes`    | `Vec<u8>`                        | `BYTEA`           | CBOR: a byte string; JSON: an array of integers. `Geography` and `Geometry` (EWKB) are the same *(since 0.21.0, unreleased, [cratestack#1425](https://github.com/cratestack/cratestack/issues/1425))*. Before 0.21.0 CBOR wrote an array of integers too, and servers accept either form on requests. See [Bytes on the wire](#bytes-on-the-wire). |
@@ -79,6 +79,28 @@ For a `Vec<u8>` field you write yourself, which keeps serde's default, add
 `#[serde(serialize_with = "cratestack::serialize_bytes_shape")]` to write the
 same form, and `#[serde(deserialize_with = "cratestack::deserialize_bytes")]` to
 read either one.
+
+## DateTime
+
+*Next release, [cratestack#1473](https://github.com/cratestack/cratestack/pull/1473).*
+A `DateTime` field is `cratestack::DateTime`: one instant in UTC, a
+`Copy` newtype over `jiff::Timestamp`. It replaced
+`chrono::DateTime<chrono::Utc>` because RUSTSEC-2026-0543 marks `chrono`
+unmaintained. Years -9999 to 9999.
+
+Nothing on the wire or in the database changed:
+
+- JSON and CBOR carry RFC 3339 text with `Z` and 0, 3, 6 or 9 fraction
+  digits (`2026-01-02T03:04:05.120Z`), as `chrono` wrote it. In CBOR it is
+  a text string.
+- Input takes any offset under 24 hours, and `T`, `t` or a space between
+  date and time. A text without an offset is refused.
+- Postgres stores `TIMESTAMPTZ`; SQLite stores the text with 6 digits.
+
+Code that named `chrono` types changes. `Utc::now()` is
+`DateTime::now()`, `timestamp()` is `unix_seconds()`, and durations are
+`jiff::SignedDuration` (`cratestack::jiff`). The full table is in the
+framework's CHANGELOG.
 
 ## BigInt
 
