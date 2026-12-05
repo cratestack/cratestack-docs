@@ -95,8 +95,12 @@ The contract is the Dart one:
   the request. The client surfaces it as `ClientError::HttpTransport` and `RpcClientError::HttpTransport`.
 - It may rewrite the body and the headers, and so seal the request in a format of its own. It may choose that
   format **per message**, for example one signed message for a small body and a signed stream for a large one.
-  The client sets the inner `Content-Type`, and the transport may replace it with its own media type, with
-  parameters of its own. A server, or a gateway in front of it, removes the wrapper again.
+  The client sets the inner `Content-Type`, and the transport may replace it with its own media type. A wrapping
+  format may keep its own settings inside the body, where they can be signed, rather than in media-type parameters
+  that a proxy can change. A server, or a gateway in front of it, removes the wrapper again.
+- It may unwrap an answer the same way: it returns the inner bytes and their inner `Content-Type`, and the client
+  decodes them as if they had come plain. A wrapper that states the server's choices (compact keys or not) is read
+  there.
 
 `reqwest` stays the default adapter. `HttpClient` gets a third variant, `Transport(Arc<dyn HttpTransport>)`, and
 the plain and middleware paths do not change. Buffered, streamed, sealed, RPC unary, batch and `@stream` calls
@@ -158,9 +162,11 @@ a later ADR adds a framing trait beside `StreamSealer`.
 ### 4. Compact keys from the first call (not built yet)
 
 `with_compact_keys` gains a start mode. `CompactStart::Adaptive`, the default and today's behaviour, sends a request
-compact only after the op answered compact. `CompactStart::FirstCall` sends compact from the first call. It is for a
-client built from the same schema as the server, whose contract digest the server accepts, as the
-`Cratestack-Contract` selector already proves on every call. A `415` still turns the op back to named. The
+compact only after the op answered compact, and a `415` turns the op back to named. `CompactStart::Always` sends
+compact from the first call and never falls back: a refusal is returned as the error it is. It is for a client built
+from the same schema as the server, whose contract digest the server accepts, as the `Cratestack-Contract` selector
+already proves on every call. A host that negotiates in its own wrapper uses `Always` and reads the server's choice
+from the unwrapped answer's `Content-Type`. The
 transport sees the inner type in `Content-Type` (`application/vnd.cratestack.compact+cbor`), so a wrapping format
 can record it in a parameter of its own media type, and a gateway that removes the wrapper restores it.
 
