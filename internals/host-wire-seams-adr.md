@@ -1,6 +1,6 @@
 ---
 title: "ADR 0025: Host Wire Seams for the Rust Client"
-description: A host plugs its own transport, signing and stream framing into a generated Rust client without forking CrateStack. The Rust client gets the HTTP transport seam the Dart client has had since 0.16.0, and include_client_schema! emits a procedures trait, its implementation and a fake. Proposed.
+description: A host plugs its own transport, signing and framing into a generated Rust client without forking CrateStack. The Rust client gets the HTTP transport seam the Dart client has had since 0.16.0, bodies stream end to end, compact keys can be on from the first call, and include_client_schema! emits a procedures trait, its implementation and a fake. Proposed.
 ---
 
 # ADR 0025: Host Wire Seams for the Rust Client
@@ -9,6 +9,9 @@ description: A host plugs its own transport, signing and stream framing into a g
 
 **Proposed**, 2026-12-05. Acceptance is the maintainer's decision. The number is the next free one across both
 repositories: 0024 is taken. This ADR lives here because the seam is public API that client authors implement.
+
+Built so far: §1 in [cratestack#1484](https://github.com/cratestack/cratestack/pull/1484), §2 in
+[cratestack#1483](https://github.com/cratestack/cratestack/pull/1483). §4 and §5 are not built yet.
 
 ## Context
 
@@ -25,10 +28,11 @@ What CrateStack already has, at `cratestack/cratestack@4370809e` (0.22.0):
 | Encode and decode a body | `CratestackCodec`, `HttpClientCodec` | `cratestack-core`, `cratestack-client-rust` |
 | Seal or open a body with the request's context, unary and streamed | `CratestackEnvelope`, `StreamSealer`, `StreamOpener` | `cratestack-core::codec` (ADR 0006) |
 | Add headers to a call | `RequestAuthorizer` | `cratestack-client-rust` |
-| Streamed answers | `@stream` procedures as `application/cbor-seq`; subscriptions over SSE, WebSocket and WebTransport | server and every client |
+| Streamed answers | `@stream` procedures as `application/cbor-seq`, written item by item; subscriptions over SSE, WebSocket and WebTransport | server and every client |
+| Compact field keys | `with_compact_keys`: a request goes compact only after the op answered compact once | every client |
 | A transport port | Dart only: `CratestackHttpTransport`, since 0.16.0 | generated `runtime.dart` |
 
-Three things are missing in Rust:
+Missing in Rust:
 
 1. **A transport port.** `HttpClient` is a crate-private enum over `reqwest::Client` and
    `reqwest_middleware::ClientWithMiddleware`.
@@ -37,6 +41,9 @@ Three things are missing in Rust:
 3. **A body rewrite at the transport.** `CratestackEnvelope` binds a body to the op id or route template on
    purpose, never to the raw URL path. A host format that signs the final method, path and query has to see the
    request as it goes out.
+4. **Request bodies that stream.** A request body is always one buffer.
+5. **Compact keys from the first call.** A host that ships the client and the server from one schema knows the
+   server reads compact keys, but the client still sends its first call named.
 
 ## Decision
 
@@ -45,32 +52,38 @@ Three things are missing in Rust:
 `cratestack-client-rust` adds a public module `transport`:
 
 ```rust
+#[non_exhaustive]
 pub struct TransportRequest {
     pub method: http::Method,
-    pub url: url::Url,             // absolute, query included
-    pub headers: http::HeaderMap,  // everything the client set, after the authorizer and the envelope
-    pub body: bytes::Bytes,        // the exact bytes; empty for no body
+    pub url: url::Url,              // absolute, query included
+    pub headers: http::HeaderMap,   // everything the client set, after the authorizer and the envelope
+    pub body: RequestBody,
     pub idempotency: RequestIdempotency,
 }
+impl TransportRequest { pub fn try_clone(&self) -> Option<Self>; } // `None` for a streamed body
 
+#[non_exhaustive]
+pub enum RequestBody { Full(bytes::Bytes), Stream(BodyStream) }
+
+#[non_exhaustive]
 pub struct TransportResponse {
     pub status: http::StatusCode,
     pub headers: http::HeaderMap,
-    pub body: BodyStream,          // read once, as it arrives
+    pub body: BodyStream,           // read once, as it arrives
 }
 
-pub type BodyStream = Pin<Box<dyn Stream<Item = Result<Bytes, TransportError>> + Send>>; // no `Send` on wasm32
+pub type BodyStream = Pin<Box<dyn Stream<Item = Result<Bytes, HttpTransportError>> + Send>>; // no `Send` on wasm32
 
-#[derive(Debug, thiserror::Error)]
-#[error("{message}")]
-pub struct TransportError { pub may_have_run: bool, pub message: Cow<'static, str> }
+pub struct HttpTransportError { /* may_have_run, message */ }
+impl HttpTransportError { pub fn unsent(..) -> Self; pub fn broken(..) -> Self; pub fn may_have_run(&self) -> bool; }
 
 #[async_trait::async_trait]                    // `?Send` on wasm32, as `RequestAuthorizer`
 pub trait HttpTransport: Send + Sync + 'static {
-    async fn send(&self, request: TransportRequest) -> Result<TransportResponse, TransportError>;
+    async fn send(&self, request: TransportRequest) -> Result<TransportResponse, HttpTransportError>;
 }
 
 impl<C: HttpClientCodec> CratestackClient<C> {
+    pub fn from_transport(config: ClientConfig, codec: C, transport: Arc<dyn HttpTransport>) -> Self;
     pub fn with_transport(self, transport: Arc<dyn HttpTransport>) -> Self;
 }
 ```
@@ -78,17 +91,18 @@ impl<C: HttpClientCodec> CratestackClient<C> {
 The contract is the Dart one:
 
 - A transport resolves with the response for every status. The client maps a 4xx or 5xx as it does today.
-- It fails with `TransportError` only when no answer came. `may_have_run` says whether the server can have seen
-  the request.
-- It may rewrite the body and the headers, and so seal the request in a format of its own. The client sets the
-  inner `Content-Type`, and the transport may replace it with its own media type. A server, or a gateway in front
-  of it, has to remove the wrapper again.
+- It fails with `HttpTransportError` only when no answer came. `may_have_run` says whether the server can have seen
+  the request. The client surfaces it as `ClientError::HttpTransport` and `RpcClientError::HttpTransport`.
+- It may rewrite the body and the headers, and so seal the request in a format of its own. It may choose that
+  format **per message**, for example one signed message for a small body and a signed stream for a large one.
+  The client sets the inner `Content-Type`, and the transport may replace it with its own media type, with
+  parameters of its own. A server, or a gateway in front of it, removes the wrapper again.
 
 `reqwest` stays the default adapter. `HttpClient` gets a third variant, `Transport(Arc<dyn HttpTransport>)`, and
-the plain and middleware paths do not change. Every send path uses it: buffered, streamed, sealed, RPC unary,
-batch and `@stream`. The subscription transports (SSE, WebSocket, WebTransport) keep their own connections in
-this version. Making `reqwest` an optional default feature is a later change. The port already lets a host avoid
-it at run time.
+the plain and middleware paths do not change. Buffered, streamed, sealed, RPC unary, batch and `@stream` calls
+go through it, and so do SSE and cbor-seq subscriptions. WebSocket and WebTransport subscriptions keep their own
+connections in this version. Making `reqwest` an optional default feature is a later change. The port already
+lets a host avoid it at run time.
 
 Order on a call: `codec.encode`, then the authorizer's headers, then `envelope.seal` when one is set, then the
 compact wire, then `transport.send`. An answer goes back in the reverse order. Retries belong to the transport,
@@ -116,7 +130,7 @@ impl Procedures for FakeProcedures { /* a procedure with no handler is `Procedur
 ```
 
 - `ProcedureError` is `RpcClientError` on `transport rpc` and `ClientError` on REST, which are the errors the
-  methods return today.
+  methods return today. A REST method's per-call headers are empty through the trait.
 - The trait can be used as `Arc<dyn Procedures>`, which is how an app injects a client. It costs one allocation per
   call. The inherent methods stay, so `.queue(&mut batch)` still works.
 - The fake has no dependency and no I/O. A test builds it with `on_*` handlers, and a `@stream` handler returns a
@@ -126,18 +140,47 @@ impl Procedures for FakeProcedures { /* a procedure with no handler is `Procedur
   replaced in a test: a Dart class through `implements`, a TypeScript object through its structural type. A
   generated fake for them would be new API with no gap to close.
 
-### 3. Streams need no new framing
+### 3. Streams are real streams, end to end
 
-`@stream` already gives a typed, incremental `RpcStream` over `application/cbor-seq`. Through a custom transport
-the cbor-seq reader takes `BodyStream` instead of `reqwest::Response::bytes_stream`. A host stream format of its
-own (an SSE dialect, a tagged frame layout) is not part of this ADR. If one is needed, a later ADR adds a framing
-trait beside `StreamSealer`.
+No layer collects a whole streamed body:
 
-### 4. The server half is the envelope
+- **Server:** a `@stream` procedure's items are encoded one at a time onto the response body, as today.
+- **Transport:** `TransportResponse::body` is a `BodyStream`. A transport hands chunks over as they arrive.
+- **Client:** the cbor-seq reader decodes each item as soon as its last byte arrives and sends it to the caller's
+  `RpcStream`. Through a custom transport it reads `BodyStream` instead of `reqwest::Response::bytes_stream`.
+- **Request:** `RequestBody::Stream` carries a body produced piece by piece to the transport, which can sign or
+  frame each piece as it goes. A wrapping transport signs and sends chunk by chunk, so even a `Full` body never
+  needs a second whole copy.
+
+A host stream format of its own (an SSE dialect, a tagged frame layout) is not part of this ADR. If one is needed,
+a later ADR adds a framing trait beside `StreamSealer`.
+
+### 4. Compact keys from the first call (not built yet)
+
+`with_compact_keys` gains a start mode. `CompactStart::Adaptive`, the default and today's behaviour, sends a request
+compact only after the op answered compact. `CompactStart::FirstCall` sends compact from the first call. It is for a
+client built from the same schema as the server, whose contract digest the server accepts, as the
+`Cratestack-Contract` selector already proves on every call. A `415` still turns the op back to named. The
+transport sees the inner type in `Content-Type` (`application/vnd.cratestack.compact+cbor`), so a wrapping format
+can record it in a parameter of its own media type, and a gateway that removes the wrapper restores it.
+
+### 5. Streamed request arguments (not built yet)
+
+A procedure may take one `Bytes` argument marked `@stream`: the client sends it as `RequestBody::Stream`, and the
+server reads it as a `Stream<Item = Result<Bytes, _>>` without collecting it. The details (the frame that carries
+the other arguments, limits, idempotency) belong to the PR that builds it.
+
+### 6. The server half is the envelope
 
 A service that verifies the host format itself implements `CratestackEnvelope` (and `StreamOpener` for streams),
 which the axum envelope layer already calls. A service behind a gateway that verifies and removes the wrapper
 needs nothing.
+
+### 7. Additive, and breaking changes are listed
+
+Every part is additive: new types, new constructors, new variants of `#[non_exhaustive]` error enums, a new
+generated trait beside the existing struct. A part that turns out to need a breaking change lists it under
+"Breaking" in the CHANGELOG of the release that ships it.
 
 ## Consequences
 
@@ -151,8 +194,10 @@ needs nothing.
 
 ## Alternatives considered
 
-- **A third `HttpClient` variant for one host's stack.** This ties the framework to a private type. Rejected.
 - **A `reqwest_middleware::Middleware` that signs the body.** It works only on `reqwest`, so it cannot carry HTTP/3
   through another stack, a WebSocket or wasm. Rejected.
 - **Generating the trait by a separate CLI step.** That would be one more generated file to keep in sync, while
   the macro already has the procedure list. Rejected.
+- **A codec registry keyed by media-type parameters inside CrateStack.** A host's parameters mean nothing to
+  CrateStack. The transport owns its wrapper and its parameters, and the inner type stays a CrateStack type.
+  Rejected.
