@@ -18,8 +18,8 @@ It ships a tested `DataProvider` for both transports —
 (RPC) — covering everything below: pagination, the filter-operator
 mapping, non-`id` primary keys, `@version` optimistic locking, and bulk
 operations. Pair it with `generate-typescript --refine`, which emits the
-resource manifest for your schema, and you write no dataProvider code at
-all.
+resource manifest and the `procedures` map for your schema, and you write no
+dataProvider code at all, for models and for procedures alike.
 
 This guide is the **hand-wired** version of the same thing. Read it when
 you need to understand what the package does under the hood, or when you
@@ -666,8 +666,29 @@ where the method exists but a *particular caller* still can't use it.
 ## Procedures as `custom`
 
 A cratestack `procedure` call has no other home in a `DataProvider` —
-map refine's `custom` onto `client.procedures.<name>(...)`, using
-`meta.procedure` to name which one:
+refine's `custom` maps onto `client.procedures.<name>(...)`, using
+`meta.procedure` to name which one.
+
+With `--refine`, you write none of that *(since 0.23.0, unreleased)*.
+The generated `refine.ts` also exports `cratestackRefineProcedures(client)`, the `procedures` map
+for both providers:
+
+```ts
+import { cratestackRefineProcedures, cratestackRefineResources } from "@example/api-client/refine";
+
+const dataProvider = createCratestackDataProvider(cratestackRefineResources(client), {
+  procedures: cratestackRefineProcedures(client),
+});
+```
+
+It has one entry per procedure, keyed like `client.procedures.<name>`. Subscriptions are streams,
+not calls, so they are left out. Each entry keeps the generated client's types: called directly it
+takes the procedure's own arguments and returns its own result type, and the map as a whole is
+assignable to the provider's `procedures` option. A schema with procedures and no model gets an empty
+resource map and a full procedures map.
+
+The hand-wired version, for when you do not take the package, is a `custom` that looks the
+procedure up by name:
 
 ```ts
 async function custom({ payload, meta }: CustomParams): Promise<CustomResponse> {
