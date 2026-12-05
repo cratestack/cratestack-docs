@@ -150,6 +150,7 @@ const internals: DefaultTheme.SidebarItem[] = [
       { text: "ADR 0021: Pluggable Authentication: the AuthProvider Seam", link: "/internals/auth-seam-adr" },
       { text: "ADR 0022: Authentication Requirements in the Schema", link: "/internals/authn-requirements-adr" },
       { text: "ADR 0023: Multi-file Schemas", link: "/internals/multi-file-schemas-adr" },
+      { text: "ADR 0025: Host Wire Seams for the Rust Client", link: "/internals/host-wire-seams-adr" },
     ],
   },
   {
