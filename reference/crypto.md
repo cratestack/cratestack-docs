@@ -1,6 +1,6 @@
 ---
 title: Crypto Provider
-description: Selecting the rustls crypto backend, and the current (non-functional) state of the `aws-lc-rs` option.
+description: Selecting the rustls crypto backend, sqlx's TLS backend (`tls-ring` or `tls-aws-lc-rs`), and the current (non-functional) state of the FIPS option.
 ---
 
 # Crypto Provider
@@ -32,6 +32,46 @@ for:
 2. internal services that don't terminate TLS themselves
 3. consumer-facing services in jurisdictions with no FIPS requirement
 
+## sqlx's TLS backend: `tls-ring` or `tls-aws-lc-rs`
+
+*(unreleased, [cratestack#334](https://github.com/cratestack/cratestack/issues/334))*
+`cratestack-sqlx` used to choose `ring` for sqlx's Postgres TLS in the
+workspace's own `sqlx-core` entry, so no consumer could take it away. It is
+now a choice, made with one of two Cargo features:
+
+| Feature | sqlx connects through | Default |
+| --- | --- | --- |
+| `tls-ring` | rustls with `ring` | yes |
+| `tls-aws-lc-rs` | rustls with `aws-lc-rs` | no |
+
+`cratestack-pg`, `cratestack-service` and `cratestack-outbox` forward both,
+with `tls-ring` on by default, so a build with default features is unchanged.
+To run sqlx on `aws-lc-rs` (the provider rustls itself defaults to), turn the
+default off and name it:
+
+```toml
+[dependencies]
+cratestack = { package = "cratestack-pg", version = "...", default-features = false, features = [
+    "postgres", "decimal-rust-decimal", "codec-json", "tls-aws-lc-rs",
+] }
+```
+
+Keep these rules in mind:
+
+1. **One of the two must be on** whenever `cratestack-sqlx` is in the build.
+   With `default-features = false` and neither named, `cratestack-sqlx`
+   refuses to compile. sqlx without TLS still connects: `sslmode=prefer`,
+   the default, falls back to plain text. The error is there to prevent that
+   silent downgrade.
+2. **Both on compiles.** Cargo features add up across a graph, so another
+   dependency may turn `tls-ring` on next to yours. sqlx then uses `ring`.
+3. **With `tls-aws-lc-rs` alone, `ring` is not in `cratestack-sqlx`'s
+   graph.** CrateStack's CI checks this. Through `cratestack-pg`,
+   `cratestack-client-rust` still links `ring` for its fallback provider
+   ([below](#fips-validated-backend-not-yet-functional)).
+4. **Without `postgres`** (`cratestack-sqlx` absent), both features change
+   nothing.
+
 ## FIPS-validated backend: not yet functional
 
 `crypto-aws-lc-rs` (on `cratestack-pg`) is a **reserved, non-functional**
@@ -52,14 +92,15 @@ Do not enable this feature.
 ```
 
 This isn't a smaller bug that will be patched independently — `aws-lc-rs`
-isn't even a dependency of `cratestack-pg` under any feature today, and
-both `cratestack-sqlx` and `cratestack-client-rust` hard-select `ring` at
-compile time regardless of this flag. Cargo features are purely additive,
-so flipping `crypto-aws-lc-rs` on cannot subtract `ring` from the build —
-there is no way, today, for this flag to actually change the TLS backend.
-Making it real requires the TLS backend to become a genuine choice across
-both of those crates first; that work is tracked in the issue above but
-has not landed.
+isn't a FIPS-validated module in any feature of `cratestack-pg` today, and
+`cratestack-client-rust` hard-selects `ring` at compile time regardless of
+this flag. Cargo features are purely additive, so flipping
+`crypto-aws-lc-rs` on cannot subtract `ring` from the build — there is no
+way, today, for this flag to actually change the TLS backend. Making it real
+requires the TLS backend to become a genuine choice in both `cratestack-sqlx`
+and `cratestack-client-rust` first. `cratestack-sqlx`'s half has landed
+([above](#sqlxs-tls-backend-tls-ring-or-tls-aws-lc-rs), unreleased); the
+client's is tracked in the issue above and has not.
 
 Previously, enabling the feature silently returned `Ok(())` from
 `install_fips_crypto_provider()` without installing any provider — a
@@ -102,8 +143,9 @@ above, and with the feature it fails to compile.
    crates in the dependency graph (PostgreSQL drivers, HTTP clients) need
    their own selection.
 3. **Not a database TLS configuration.** SQLx's PostgreSQL TLS is
-   configured separately through the connection string and feature
-   flags on `sqlx`.
+   configured through the connection string (`sslmode`, `sslrootcert`) and
+   its backend through `tls-ring` or `tls-aws-lc-rs`
+   ([above](#sqlxs-tls-backend-tls-ring-or-tls-aws-lc-rs)).
 
 ## Read Next
 

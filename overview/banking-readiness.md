@@ -33,7 +33,7 @@ The track stops short of:
 3. signed audit chains / immutable WORM storage
 4. field-level read masking or write blocking — model-level only
 5. an HSM-backed signing or key-management abstraction
-6. a working FIPS-validated crypto provider — `cratestack-pg`'s `crypto-aws-lc-rs` Cargo feature is reserved but **not implemented**: enabling it is a hard `compile_error!`, not a working FIPS mode, pending the TLS backend becoming a genuine per-crate choice across `cratestack-sqlx`/`cratestack-client-rust` (both currently hard-select the non-FIPS `ring` backend); see [issue #334](https://github.com/cratestack/cratestack/issues/334)
+6. a working FIPS-validated crypto provider — `cratestack-pg`'s `crypto-aws-lc-rs` Cargo feature is reserved but **not implemented**: enabling it is a hard `compile_error!`, not a working FIPS mode, pending the TLS backend becoming a genuine per-crate choice across `cratestack-sqlx`/`cratestack-client-rust` (`cratestack-sqlx`'s is one since its `tls-ring`/`tls-aws-lc-rs` features, unreleased; `cratestack-client-rust` still hard-selects the non-FIPS `ring` backend); see [issue #334](https://github.com/cratestack/cratestack/issues/334)
 
 ## Adoption Order
 
