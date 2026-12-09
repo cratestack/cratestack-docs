@@ -108,6 +108,8 @@ The Rust types gained a field for this: `CratestackErrorResponse` and `RpcErrorB
 | Dart | `CratestackRestException`: `code`, `message`, `details`, `extra`, `challenges`, `headers` (and the raw `body`) | `CratestackRpcException`: `code`, `message`, `details`, `extra`, `challenges`, `headers`; `RpcErrorBody.extra` |
 | TypeScript | `CratestackHttpError`: `body` (`CratestackErrorResponse`), `code`, `details`, `extra`, `challenges` (and the raw `payload`) | `CratestackRpcError`: `code`, `details`, `body`, `extra`, `headers`, `challenges` |
 
+An application's own error (a `DomainError`, with its own status and body) is read differently: in Rust it is `ClientError::Domain` or `RpcClientError::Domain`, not `Remote`. See [Domain errors](/guides/domain-errors#in-the-clients) *(unreleased, [cratestack#1512](https://github.com/cratestack/cratestack/pull/1512))*.
+
 ```dart
 try {
   await client.accounts.get(7);
