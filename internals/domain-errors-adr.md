@@ -112,9 +112,8 @@ member.
 - The rule that an error body uses the negotiated response transport has an exception: a domain error answers
   in its own content type.
 - A browser client on another origin needs the CORS expose header to tell a REST domain error apart.
-- A subscription refused before it opens is answered with the member, not raw (`encode_subscribe_error`
-  writes an `RpcErrorBody` in JSON). The framework's `docs/domain-errors.md` describes it as the raw REST
-  answer, so the two need reconciling.
+- A subscription refused before it opens is answered with the member, not raw: `encode_subscribe_error`
+  writes an `RpcErrorBody` in JSON, the subscribe endpoint's one encoding.
 - The Rust client's `@stream` pump does not decode the terminal error item (CBOR tag 48900) for any error.
   There a domain error, like any other, arrives as a codec error.
 - Additive: new types, a new variant of the `#[non_exhaustive]` `CratestackError`, `ClientError` and

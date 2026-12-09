@@ -150,9 +150,8 @@ clients need nothing.
 The `cratestack-domain-error` header and the raw body apply to REST procedure answers. A subscription whose
 open fails with a domain error, on either binding, is answered with an `RpcErrorBody` in JSON that carries the
 `domainError` member, and its extra headers are dropped. The TypeScript and Dart clients read the member on a
-refusal. The Rust client reads it when it decodes the refusal as an envelope. No framework test covers this
-path yet. The framework's own `docs/domain-errors.md` says this case gets the raw REST answer, but the code
-(`encode_subscribe_error`) does not do that.
+refusal. The Rust client reads it when it decodes the refusal as an envelope. The subscribe endpoint has one
+encoding, JSON, so an application's raw body is not sent as is there.
 :::
 
 ## In the clients
