@@ -309,6 +309,40 @@ credentials on the handshake; a browser, which cannot set headers there, sends t
   with `resource_exhausted` and `details.retry_after_secs`, and the socket stays open. SSE opens are charged by
   `RateLimitLayer` already. See [Rate limiting](./rate-limiting#subscriptions).
 
+### Capping concurrent HTTP streams per principal
+
+*(unreleased on main, [cratestack#1520](https://github.com/cratestack/cratestack/pull/1520))*
+The rate limit bounds how fast streams open, not how many one principal holds. WebSocket and WebTransport
+already cap sessions per principal; the HTTP routes (SSE and `application/cbor-seq`) did not.
+`SubscribeStreamCap` adds an opt-in cap. It is **off by default**: without it nothing is counted and
+nothing changes.
+
+```rust
+use cratestack::rpc::SubscribeStreamCap;
+
+// Apply it as a router extension, as `TrustedProxyConfig` is.
+let app = router.layer(axum::Extension(SubscribeStreamCap::new(4)));
+```
+
+- **`SubscribeStreamCap::new(n)`**: at most `n` concurrent streams per principal. `0` refuses every
+  stream. `.with_principal_key(fn(&CratestackContext) -> Option<String>)` counts under another key;
+  `None` means anonymous.
+- **Key:** `default_principal_key`, as for the socket bindings; an anonymous caller is counted by client
+  IP (the forwarded client IP when a trusted proxy supplied one, else the peer address).
+- **Per binding.** The HTTP cap keeps its own registry. A key's HTTP streams are not added to its
+  WebSocket or WebTransport sessions, whose limits are unchanged. Clones of one `SubscribeStreamCap` share
+  its count.
+- **Where it applies:** all four generated subscribe routes (`GET` and `POST /rpc/subscribe/<op>`,
+  `GET /$procs/<name>`, `GET /<plural>/$subscribe`), on both `text/event-stream` and
+  `application/cbor-seq`. MCP is exempt.
+- **Refusal:** after authentication and before the subscription opens, so before any frame. Over the cap
+  is `resource_exhausted` (HTTP 429; `TOO_MANY_REQUESTS` on REST) as the ordinary JSON subscribe error. A
+  client should retry the open with jittered backoff. No client changes: it is an existing code.
+- **Release:** the slot is held by the response stream and freed however it ends: the server ending it,
+  an error frame, the client disconnecting, revocation or the lifetime bound.
+- **Rebuild.** The generated subscribe handlers now call `admit_subscribe_stream` and
+  `serve_subscription_admitted`, so a crate must be rebuilt against the version that ships this.
+
 ## Ending a stream when its principal is revoked
 
 *(since 0.20.5, [cratestack#1381](https://github.com/cratestack/cratestack/issues/1381))*
@@ -608,6 +642,9 @@ constant). The binding items are under `cratestack::rpc`: `SubscribeBinding`, `S
 else (or none) is JSON. The bounds are SSE's: the credential-expiry cut-off and the open rate limit apply. The
 per-principal session cap (`SessionRegistry::admit`) is used only by the WebSocket and WebTransport bindings,
 so cbor-seq does not use it, as SSE does not.
+*(unreleased on main, [cratestack#1520](https://github.com/cratestack/cratestack/pull/1520))* The opt-in
+[`SubscribeStreamCap`](#capping-concurrent-http-streams-per-principal) caps concurrent cbor-seq and SSE
+streams per principal, with its own count.
 
 **Clients opt in; `Auto` never picks it.** A body that ends inside a frame, or between frames without `end` or
 `err`, is an error in every client, never a quiet end, because the server always sends a terminal frame. One
