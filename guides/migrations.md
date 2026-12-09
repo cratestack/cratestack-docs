@@ -121,8 +121,9 @@ each such id as `MigrationStatus::Ahead`, after the entries for your own migrati
 This also refuses a database whose applied migration file was later deleted. That is
 intended (fail closed): restore the file, or ship the newer binary.
 
-A database adopted with [`migrate baseline`](../tooling/migrate-baseline) holds a
-synthetic `<timestamp>_baseline` row that no migration file ships; see the warning there.
+The synthetic row that [`migrate baseline`](../tooling/migrate-baseline) records
+(`<timestamp>_baseline`, description starting `baseline:`) is exempt: `status` omits it and it is
+never `Ahead`. A `_baseline` id with any other description is still refused.
 
 `MigrationStatus` gains the `Ahead` variant, so an exhaustive `match` on it needs an arm.
 `DATABASE_AHEAD_CODE` and `MIGRATION_LOCK_KEY` are re-exported from `cratestack`.
