@@ -201,7 +201,7 @@ header so downstream observers can distinguish it from a live execution.
 
 A [domain error](./domain-errors), an application's own status and body, is
 recorded and replayed like any other 4xx or 5xx, byte for byte
-*(unreleased, [cratestack PR](https://github.com/cratestack/cratestack/pulls))*.
+*(unreleased, [cratestack#1512](https://github.com/cratestack/cratestack/pull/1512))*.
 
 ## Reservation tokens
 

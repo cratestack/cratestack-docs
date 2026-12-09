@@ -5,7 +5,7 @@ description: Answer with an application's own error status and body instead of C
 
 # Domain errors
 
-*(unreleased, [cratestack PR](https://github.com/cratestack/cratestack/pulls))* Everything on this page is on the
+*(unreleased, [cratestack#1512](https://github.com/cratestack/cratestack/pull/1512))* Everything on this page is on the
 framework's `main` branch and not in a release yet. The design is
 [ADR 0026: Domain Errors](/internals/domain-errors-adr).
 

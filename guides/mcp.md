@@ -213,7 +213,7 @@ audience check.
 
 Errors are `isError: true` results whose text is REST's error envelope (`code`, `message`), so MCP
 reveals nothing REST doesn't. An application's own error (a `DomainError`) is the envelope with a
-`domainError` member *(unreleased, [cratestack PR](https://github.com/cratestack/cratestack/pulls))*:
+`domainError` member *(unreleased, [cratestack#1512](https://github.com/cratestack/cratestack/pull/1512))*:
 see [Domain errors](./domain-errors).
 
 ## Resources

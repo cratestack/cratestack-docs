@@ -282,7 +282,7 @@ When a response transport has been selected successfully:
 1. error payloads must be encoded using that same response transport
 2. `Content-Type` must reflect that selected transport
 
-The exception is a [domain error](/guides/domain-errors) *(unreleased, [cratestack PR](https://github.com/cratestack/cratestack/pulls))*: a REST answer marked with `cratestack-domain-error` carries the application's body in the application's `Content-Type`, whatever the `Accept`, and with no envelope.
+The exception is a [domain error](/guides/domain-errors) *(unreleased, [cratestack#1512](https://github.com/cratestack/cratestack/pull/1512))*: a REST answer marked with `cratestack-domain-error` carries the application's body in the application's `Content-Type`, whatever the `Accept`, and with no envelope.
 
 ### Negotiation failures
 

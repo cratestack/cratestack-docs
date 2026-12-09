@@ -10,7 +10,7 @@ description: A host answers with its own error status and body. REST passes the 
 **Accepted**, 2026-12-09. Decided under delegation by the maintainer. The number is the next free one: 0025 is
 [Host Wire Seams for the Rust Client](/internals/host-wire-seams-adr).
 
-Built in the framework *(unreleased, [cratestack PR](https://github.com/cratestack/cratestack/pulls))*. The
+Built in the framework *(unreleased, [cratestack#1512](https://github.com/cratestack/cratestack/pull/1512))*. The
 guide is [Domain errors](/guides/domain-errors).
 
 ## Context
