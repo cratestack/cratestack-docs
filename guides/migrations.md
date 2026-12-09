@@ -65,6 +65,11 @@ The runner:
    one batch via `sqlx::raw_sql(&migration.up)`, inserts the record into
    `cratestack_migrations`, commits
 
+*(unreleased on main, [cratestack#1519](https://github.com/cratestack/cratestack/pull/1519))*
+The whole apply runs under a Postgres session advisory lock, and a database that is ahead of
+the binary is refused; see [Concurrent runners](#concurrent-runners) and
+[A database ahead of the binary](#a-database-ahead-of-the-binary).
+
 A failure anywhere in the batch rolls the whole migration back. A multi-
 statement script with a broken second statement leaves zero artefacts —
 the first `CREATE TABLE` rolls back with the failed `CREATE INDEX`, and
@@ -86,6 +91,42 @@ treat this as a release-process failure to escalate to humans — there is
 no `--force` flag. Restoring the original SQL or rolling forward with a
 new migration are the two acceptable resolutions.
 
+## Concurrent runners
+
+*(unreleased on main, [cratestack#1519](https://github.com/cratestack/cratestack/pull/1519); Postgres only)*
+`apply_pending` holds a Postgres **session** advisory lock, `MIGRATION_LOCK_KEY`
+(`pg_advisory_lock`; the ASCII bytes `CRATESTM`), for the whole apply. It is safe to start
+from several replicas at once: a second runner **waits** until the first finishes, then reads
+`cratestack_migrations` afresh and finds the first runner's migrations `Applied`, so each
+migration runs once.
+
+- There is **no timeout**: a stuck applier blocks the others. The holder is visible in
+  `pg_locks` with `locktype = 'advisory'`.
+- The lock lives on a connection taken out of the pool and closed at the end, so it is
+  released on success, error, panic and a dropped future, and cannot leak back into the pool.
+  It costs **one extra pool connection** while the apply runs.
+- Each migration still runs in its own transaction, `up_pre` then `up`; the lock sits around
+  those transactions and does not merge them. The checksum drift guard is unchanged.
+- `status` takes no lock. It does create the tracking table if it is missing.
+
+## A database ahead of the binary
+
+*(unreleased on main, [cratestack#1519](https://github.com/cratestack/cratestack/pull/1519))*
+If `cratestack_migrations` records an id the binary does not ship, the database was migrated
+by a newer build. `apply_pending` then applies nothing and returns
+`CratestackError::PreconditionFailed` whose details carry `code` `migration_database_ahead`
+(the constant `DATABASE_AHEAD_CODE`) and the offending ids in `unknown_ids`. `status` reports
+each such id as `MigrationStatus::Ahead`, after the entries for your own migrations.
+
+This also refuses a database whose applied migration file was later deleted. That is
+intended (fail closed): restore the file, or ship the newer binary.
+
+A database adopted with [`migrate baseline`](../tooling/migrate-baseline) holds a
+synthetic `<timestamp>_baseline` row that no migration file ships; see the warning there.
+
+`MigrationStatus` gains the `Ahead` variant, so an exhaustive `match` on it needs an arm.
+`DATABASE_AHEAD_CODE` and `MIGRATION_LOCK_KEY` are re-exported from `cratestack`.
+
 ## Inspecting state
 
 `status(&pool, &migrations)` returns one `MigrationState` per input:
@@ -100,6 +141,7 @@ pub enum MigrationStatus {
     Pending,
     Applied,
     ChecksumMismatch,
+    Ahead, // unreleased on main: applied in the database, not shipped by this binary
 }
 ```
 
@@ -134,7 +176,7 @@ All three statements land atomically. A failure in the `INSERT` rolls the
 ## What the runner is not
 
 1. not a `down`/rollback engine — `down` is recorded for audit but never run
-2. not a parallel-applier — migrations are sequential and serialized through the tracking table
+2. not a parallel-applier — migrations are sequential and serialized through the tracking table; concurrent runners queue on an advisory lock (see [Concurrent runners](#concurrent-runners))
 3. not a long-running-migration coordinator — banks executing a 6-hour `ALTER TABLE` use their own backfill tooling and record the migration as a no-op when the backfill is done
 
 ## Generating migrations from `.cstack`

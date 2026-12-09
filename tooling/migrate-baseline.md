@@ -144,6 +144,19 @@ Exit code `0`. Two things happened:
    generated "create everything" migration against tables baseline already accounted for. See
    [Migrations](./../guides/migrations) for what that table and that runner do more generally.
 
+::: warning Unreleased: a baselined database and the "ahead" refusal
+*(unreleased on main, [cratestack#1519](https://github.com/cratestack/cratestack/pull/1519))*
+The baseline row's id is `<timestamp>_baseline`, and no migration file ships it (the command
+writes no migration directory). `apply_pending` now refuses any database whose
+`cratestack_migrations` holds an id the binary does not ship (code `migration_database_ahead`,
+see [Migrations](../guides/migrations#a-database-ahead-of-the-binary)). Read from that PR's
+code, which has no exemption for the baseline row, `apply_pending` run with only the
+post-baseline migrations would therefore be refused on a baselined database, and `status`
+would list the baseline id as `Ahead`. This has not been run against a database here, and
+the PR does not mention the case: confirm the behaviour on the build you ship before relying
+on `migrate baseline` followed by `apply_pending`. On released versions nothing changes.
+:::
+
 ## Refusing a second baseline
 
 Running the exact same command again, against the same `--out-dir`, refuses outright:

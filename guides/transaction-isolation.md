@@ -70,11 +70,22 @@ database named, next to the SQLSTATE and constraint. Read all of them through ac
 
 Each returns `None` for any other variant, including the untyped `Database(String)`.
 
-**Log the accessors, not `Display`.** `Display` is unchanged: it still prints the server
-message, which can quote row values. The SQLSTATE,
-constraint, table, column and schema are names from your schema, not row data, so they are the
-log-safe path. `db_message()` is the same text `Display` prints, so keep it out of logs that
-must not carry row values.
+**Log the accessors, not `Display`.** On 0.23.1 and earlier, `Display` prints the server
+message, which can quote row values. The SQLSTATE, constraint, table, column and schema are
+names from your schema, not row data, so they are the log-safe path. On those releases
+`db_message()` is the same text `Display` prints, so keep it out of logs that must not carry
+row values.
+
+*(unreleased on main, [cratestack#1515](https://github.com/cratestack/cratestack/pull/1515))*
+`Display` and `Debug` of a `DatabaseTyped` error (and of `DbErrorInfo`) no longer print the
+driver message, because it can quote row values or, for a connection error, carry a URL and
+password. `Display` is now `database: sqlstate 23505, constraint k, table t` (only the parts
+the server named, or `database: error` when it named none), and `Debug` shows `detail` as
+`<redacted>`. The message is reachable only on purpose, through `db_message()`, `detail()` or
+the public `DbErrorInfo::detail` field. This is a behaviour change to log text only: a test
+or alert that matches the old `Display` text must read `db_message()` instead. The wire
+message is unchanged, and so is `ConflictTyped`, whose message is the public 409 message.
+SQLite reports no table, so `db_table()` is `None` there.
 
 A classification sketch (SQLSTATE plus constraint plus table, never the message):
 
@@ -431,6 +442,62 @@ matched `Database(_)` for those errors must also match `DatabaseTyped(_)`, or us
 
 The full design, including what stays outside the guarantee, is
 [`docs/design/procedure-isolation.md`](https://github.com/cratestack/cratestack/blob/main/docs/design/procedure-isolation.md).
+
+## Advisory locks inside a transaction
+
+*(unreleased on main, [cratestack#1516](https://github.com/cratestack/cratestack/pull/1516); Postgres only)*
+The `tx` that `db.transaction(async |tx| ..)` hands the body can take a Postgres advisory lock
+on **that transaction's own connection**. A lock taken through a pooled builder would run on
+some other connection and be released before the statement returned; these are released only
+by the `COMMIT` or `ROLLBACK` of the transaction that took them. There is no unlock and no
+session-level lock, so a pooled connection can never carry a lock back to the pool.
+
+| Call | Behaviour |
+| --- | --- |
+| `tx.advisory_xact_lock(key).await?` | `pg_advisory_xact_lock`: waits, with no timeout of its own, until every other holder commits or rolls back |
+| `tx.try_advisory_xact_lock(key).await? -> bool` | `pg_try_advisory_xact_lock`: never waits; `true` if this transaction now holds the key (including when it already did), `false` if another holds it |
+| `tx.advisory_key(text, seed).await? -> AdvisoryKey` | the value of `hashtextextended(text, seed)`, computed by the database (one round trip, Postgres 11 or newer), so it always equals the same call in your SQL or a trigger |
+
+`key` is anything `Into<AdvisoryKey>`: an `i64` (one `bigint` key) or an `(i32, i32)` pair.
+`AdvisoryKey` is exported from `cratestack` and `cratestack_sqlx`.
+
+```rust
+db.transaction(async |tx| {
+    let key = tx.advisory_key(&format!("transfer:{account_id}"), 0).await?;
+    tx.advisory_xact_lock(key).await?;
+    // read, decide, write: no other transaction holding this key is in here
+    Ok::<_, CratestackError>(())
+})
+.await?;
+```
+
+The two key forms are different key spaces in Postgres: `Pair(1, 2)` never conflicts with
+any `Single(_)`. A lock and the SQL that must agree with it have to use the same form.
+
+Lock ordering is yours to get right:
+
+- Take every lock the transaction needs **before its first write**, and in one global order
+  (sort by key, or fix an order per kind), as you would for `SELECT .. FOR UPDATE` on
+  several rows. Postgres aborts one victim of an advisory deadlock (`40P01`) but cannot tell
+  you the order was wrong.
+- Advisory locks are **not** ordered against row locks. A transaction that holds a row lock
+  and then waits on an advisory key can deadlock with one that does the reverse. Pick one
+  order (advisory first) and keep to it, triggers included.
+- Prefer `try_advisory_xact_lock` when "someone else is already doing this" is an acceptable
+  answer: it cannot deadlock. Bound a blocking wait with `SET LOCAL lock_timeout`.
+- The key space is one flat, database-wide namespace shared with every other user of
+  advisory locks, your triggers and other libraries included. Derive keys with
+  `advisory_key` from a namespaced string rather than hand-picking small integers.
+- Re-locking a key the transaction already holds succeeds at once.
+- Inside an [`@isolation` procedure](#procedure-level-isolation), `db.transaction` is a
+  `SAVEPOINT` of the procedure's transaction, so a lock lives until the outer transaction
+  ends (or until the savepoint is rolled back, for a lock taken inside it).
+- An `Err` from these calls, a deadlock victim included, leaves the transaction aborted:
+  return it from the body so `db.transaction` rolls back.
+
+SQLite has no `Tx` handle and no advisory locks (its write transactions are already
+serialised), so these methods do not exist there: a compile error, not a silent no-op. They
+have no schema, REST, RPC or client surface.
 
 ## What this is not
 
