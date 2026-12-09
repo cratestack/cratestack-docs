@@ -269,7 +269,7 @@ This table is descriptive guidance rather than a promise that every generated li
 
 1. response-only support is implemented
 2. explicit route opt-in is implemented through generated route capability metadata
-3. explicit Rust client sequence decoding is implemented for generated list-returning procedures, including a genuinely incremental path (`RpcClient::call_streaming` / `CratestackClient::post_list_streamed`) that decodes items as bytes arrive rather than buffering the whole body first
+3. explicit Rust client sequence decoding is implemented for generated list-returning procedures, including a genuinely incremental path (`RpcClient::call_streaming` / `CratestackClient::post_list_streamed`) that decodes items as bytes arrive rather than buffering the whole body first. *(unreleased on main, [cratestack#1525](https://github.com/cratestack/cratestack/pull/1525), closes [#999](https://github.com/cratestack/cratestack/issues/999))* The generated REST client exposes it as `<procedure>_streamed` on every list-returning procedure; against a plain `T[]` procedure, which the server answers buffered, it replays the body item by item
 4. request-side `application/cbor-seq` is not implemented
 5. model CRUD routes do not expose `application/cbor-seq`
 
