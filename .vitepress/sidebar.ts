@@ -46,6 +46,7 @@ const documentation: DefaultTheme.SidebarItem[] = [
       { text: "Reducing payload size", link: "/guides/payload-size" },
       { text: "RPC transport", link: "/guides/rpc-transport" },
       { text: "Subscriptions", link: "/guides/subscriptions" },
+      { text: "Domain errors", link: "/guides/domain-errors" },
       { text: "MCP: tools and resources for agents", link: "/guides/mcp" },
       { text: "Procedures-Only Servers with No Database", link: "/guides/no-database-procedures" },
     ],
@@ -151,6 +152,7 @@ const internals: DefaultTheme.SidebarItem[] = [
       { text: "ADR 0022: Authentication Requirements in the Schema", link: "/internals/authn-requirements-adr" },
       { text: "ADR 0023: Multi-file Schemas", link: "/internals/multi-file-schemas-adr" },
       { text: "ADR 0025: Host Wire Seams for the Rust Client", link: "/internals/host-wire-seams-adr" },
+      { text: "ADR 0026: Domain Errors", link: "/internals/domain-errors-adr" },
     ],
   },
   {

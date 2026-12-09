@@ -407,6 +407,8 @@ A CBOR request body is exactly one item. Bytes after the first item are refused 
 
 `aborted` (REST `TRANSACTION_ABORTED`, HTTP 409) is new in 0.14.1. It means an [`@isolation`](./transaction-isolation#retries-exhausted) procedure ran out of retries after serialization failures or deadlocks: nothing was committed, and sending the same request again (for a unary call, under the same `Idempotency-Key`, which `IdempotencyLayer` released) is expected to succeed. `conflict` keeps its meaning (a retry repeats it). Only that procedure answers `aborted`; a caller that propagates another procedure's abort answers `internal`. `@cratestack/link-batch`'s `errorStatus` maps `aborted` to 409, the Rust client does the same for a batch frame, and the TypeScript and Dart RPC runtimes list the code.
 
+An application's own error (a `DomainError`) keeps this shape and adds a `domainError` member with its status, its own code, its content type and its body as sent; `code` is derived from the status and `message` is the reason phrase *(unreleased, [cratestack PR](https://github.com/cratestack/cratestack/pulls))*. A unary answer also carries its status and extra headers. See [Domain errors](./domain-errors).
+
 The two tower middleware layers participate in this vocabulary too: every response they emit themselves is now the codec-negotiated envelope — `RpcErrorBody` on `/rpc/*` paths, `CratestackErrorResponse` elsewhere — rather than a bare `text/plain` string. See [rate limiting](./rate-limiting#request-flow).
 
 ## Client middleware — the `RpcLink` chain

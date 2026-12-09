@@ -199,6 +199,10 @@ headers (`Content-Length`, `Date`) are filtered at capture time and not
 restored. A replay carries an additional `Idempotency-Replayed: true`
 header so downstream observers can distinguish it from a live execution.
 
+A [domain error](./domain-errors), an application's own status and body, is
+recorded and replayed like any other 4xx or 5xx, byte for byte
+*(unreleased, [cratestack PR](https://github.com/cratestack/cratestack/pulls))*.
+
 ## Reservation tokens
 
 Every reservation carries a UUID `reservation_id`. `complete` and `release`
