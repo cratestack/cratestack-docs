@@ -486,7 +486,7 @@ check on generated identifiers (the snake_case of every field name) is unchanged
 
 **Embedded caveat.** `include_embedded_schema!` has no migrate step. Adding or changing `@@map` on a
 device creates a new empty table and orphans the old rows; adding `@map` to an existing column
-errors. Re-sync or wipe an embedded cache when a mapping changes.
+errors. Re-sync or wipe an embedded cache when a mapping changes. *(Unreleased on main, [cratestack#1526](https://github.com/cratestack/cratestack/pull/1526).)* A changed schema is now detected: the generated `store::bootstrap` refuses a store built from a different schema, and `store::open_or_reset` wipes it. See [Bootstrapping the store without SQL](/guides/offline-first-sqlite#bootstrapping-the-store-without-sql).
 
 **Where it is allowed.** On models, and on stored scalar fields of models and mixins. It is refused
 on relation fields (including to-many back-references), `@computed` fields, fields of a `view`,

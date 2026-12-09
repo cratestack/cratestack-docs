@@ -154,6 +154,42 @@ Where you cannot:
 Raising the limit needs a stack to match. At 256, a debug-build decode into `serde_json::Value` overflowed a 1 MB thread stack. Keep the default unless you have input that genuinely nests deeper, and test the higher value on the smallest stack your threads use.
 :::
 
+#### `application/cbor-seq` items
+
+*(Unreleased on main, [cratestack#1524](https://github.com/cratestack/cratestack/pull/1524), refs [cratestack#1002](https://github.com/cratestack/cratestack/issues/1002).)*
+The framers that split an `application/cbor-seq` body into items have a fixed limit of **256**
+levels per item, not the 128 of the decode above, and they do not take a `maxDepth`. Each item
+still goes through the normal decode afterwards, with that decode's limit. The Rust
+`CborSeqChunkDecoder` did not enforce 256 before: it took an item nested 257 levels deep, or
+one with a stray break byte, as a valid item. It now returns an error for both, as the
+TypeScript scanner already did:
+
+- **Nesting.** 256 nested arrays around a scalar frame as one item; 257 are refused.
+- **A stray break.** A break byte (`0xff`) anywhere but closing an indefinite-length array, map or
+  string is refused: `01ff` (after a complete item) and `a1ff00` (a break where a map key
+  belongs). `81ff`, a break inside a definite-length array, was already refused.
+
+The change only affects input that was already malformed. `check_depth` shares it: it now
+returns `CratestackError::Codec` ("unexpected break") for a break that closes nothing, in any
+CBOR body, where the full decode already refused it. The Dart scanner's template
+(`cbor_item.dart.j2`) has a 256 nesting limit and refuses a stray break in its source; no Dart
+runner has run the vectors below against it yet.
+
+**Conformance vectors.** `conformance/cbor-seq/` in the framework repository holds 26 JSON
+vectors, one file each, that the Rust and TypeScript framers both run
+(`crates/cratestack-codec-cbor/tests/cbor_seq_vectors.rs` and
+`packages/cratestack-ts-types/tests/cbor-seq-vectors.test.ts`). A vector is the input bytes in
+hex plus either the complete items it frames (`items`, with a `kinds` entry of `output` or
+`error` for each, `error` meaning a leading tag 48900), and the `pending` bytes left buffered
+(a truncated final item), or `"error": "malformed"` for a stream that must fail. They cover the
+empty stream, a truncated final item, tag 48900 mid-stream and as the last item, a tagged
+`COSE_Sign1` item that must not be mistaken for an error item, indefinite-length forms, and the
+two refusals above. Each runner feeds every vector whole, one byte at a time and split at every
+offset, and the result must be the same every way. The vectors' `README.md` describes the format
+for a Dart runner, which is not written; if you add a framer, add it to the runners rather than
+to a copy of the vectors. A `cargo fuzz` target for `CborSeqChunkDecoder` is in
+`crates/cratestack-codec-cbor/fuzz/` (nightly; not run in CI, and not run by the PR's author).
+
 ## 3. Ask for less
 
 These remove bytes outright rather than encoding them more tightly. They work the same over

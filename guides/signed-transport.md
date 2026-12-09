@@ -535,8 +535,38 @@ Each mechanism is a trait with the decided default installed by the builder:
 `ServerEnvelope::open_request` returns an `OpenedRequest` carrying an opaque per-request
 `SealContext`, which the layer hands back, untouched, to the same request's `seal_response`;
 that returns `Sealed { body, media_type }`, so a composite can answer Mac0 with Mac0.
-`ServerEnvelope` is also implemented for `Arc<T>`, and `envelope_layer::async_trait` is
-re-exported for implementing it.
+`ServerEnvelope` is also implemented for `Arc<T>` (which forwards `seal_response_shared` too),
+and `envelope_layer::async_trait` is re-exported for implementing it.
+
+### Sealing without copying the payload: `seal_response_shared`
+
+*(Unreleased on main, [cratestack#1527](https://github.com/cratestack/cratestack/pull/1527), closes [cratestack#1076](https://github.com/cratestack/cratestack/issues/1076).)*
+The layer no longer calls `seal_response` to seal a response. It calls
+`ServerEnvelope::seal_response_shared(payload: Bytes, bind, context)`, which returns
+`SealedChunks`: the message as `head ‖ payload ‖ tail` and its media type. The middle chunk is the
+handler's own `Bytes`, so the payload is not copied into the sealed message. The layer sends the
+three chunks as one body of exact length and sets `Content-Length` from their sum (it used to
+remove the header). **The bytes on the wire are unchanged**: joined, the chunks are byte for byte
+what `seal_response` returns, for every algorithm and payload size, and a client needs no change.
+
+- **The default** calls `seal_response` and returns its result as one chunk (`SealedChunks`
+  implements `From<Sealed>`). An existing `ServerEnvelope` keeps working with no edit; it just
+  keeps the one copy it always had.
+- **`CoseEnvelope` overrides it** with the zero-copy path. Underneath is
+  `CoseEnvelope::seal_response_parts(&Bytes, &Binding)`, which returns `cratestack::cose::SealedParts`:
+  `head()` and `tail()` (the signature) are built, the payload is only read to sign it, and
+  `to_bytes(payload)` joins the three into one buffer when you need contiguous bytes (that join is
+  the copy the parts avoid).
+- **A wrapper falls back to the copying path.** A custom `ServerEnvelope` that implements
+  `seal_response` and not `seal_response_shared`, such as the `Audited` wrapper below, inherits the
+  default: its `seal_response` runs, the payload is copied once, and the response is correct and
+  identical on the wire. Forward `seal_response_shared` to the inner envelope to keep the saving.
+- **If you forward it, the layer no longer runs your `seal_response`.** The layer calls only
+  `seal_response_shared`, and a forwarding override reaches the inner envelope directly. Put any
+  per-response work (an audit line, a metric) in the override too, or leave the default in place.
+- **An override must join to the same bytes.** The trait's contract is that the chunks, joined, equal
+  what `seal_response` would return. A client verifies the joined message, so a different one is a
+  failed signature, not a faster path.
 
 **Wrapping `CoseEnvelope`?** Delegate through the trait's full path.
 `CoseEnvelope` also has inherent, typed `open_request` / `seal_response` methods, and
@@ -544,7 +574,7 @@ method-call syntax picks those, so `self.inner.open_request(body, bind)` does no
 
 ```rust
 use bytes::Bytes;
-use cratestack::envelope_layer::{OpenedRequest, SealContext, Sealed, ServerEnvelope, async_trait};
+use cratestack::envelope_layer::{OpenedRequest, SealContext, Sealed, SealedChunks, ServerEnvelope, async_trait};
 use cratestack::{Binding, CratestackError};
 use cratestack::cose::CoseEnvelope;
 
@@ -567,6 +597,18 @@ impl ServerEnvelope for Audited {
         context: &SealContext,
     ) -> Result<Sealed, CratestackError> {
         ServerEnvelope::seal_response(&self.inner, payload, bind, context).await
+    }
+
+    // Optional. Leave it out and the default seals through `seal_response`
+    // above, with one payload copy. Forward it to keep the zero-copy path,
+    // and do any per-response work here as well: the layer calls this method.
+    async fn seal_response_shared(
+        &self,
+        payload: Bytes,
+        bind: &Binding<'_>,
+        context: &SealContext,
+    ) -> Result<SealedChunks, CratestackError> {
+        ServerEnvelope::seal_response_shared(&self.inner, payload, bind, context).await
     }
 }
 ```
@@ -1560,8 +1602,10 @@ At the deadline the stream ends with a terminal `unavailable` frame, message `st
   which the generated clients open signed. Otherwise only an unsigned request under `Optional` streams (plain), so give such subscriptions
   `Optional` or `Off` in the policy.
 - **Responses are re-buffered** to be sealed, up to `MAX_RESPONSE_REBUFFER_BYTES` (8 MiB);
-  a longer one becomes a sealed `500`. The payload is copied once into the sealed message; the
-  zero-copy API is cratestack#1076.
+  a longer one becomes a sealed `500`. *(Unreleased on main, [cratestack#1527](https://github.com/cratestack/cratestack/pull/1527).)*
+  `CoseEnvelope` no longer copies the payload into the sealed message (see
+  [`seal_response_shared`](#sealing-without-copying-the-payload-seal-response-shared)); before that,
+  and for a custom `ServerEnvelope` that does not override it, the payload is copied once.
 - **A semantic change with no shape change is not caught.** The digest covers what decodes, so an
   `Int` field that switches from major to minor units, or a validator that changes what a value
   means, leaves it alone. Change the op, or add a new one, when meaning changes.

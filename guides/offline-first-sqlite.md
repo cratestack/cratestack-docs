@@ -188,6 +188,90 @@ Main-thread code can still use `RusqliteRuntime::open_in_memory()` for ephemeral
 Calling `opfs::install_opfs_vfs` on the **main thread** returns `OpfsInstallError::NotSupported`. Spawn a Dedicated Worker, run the runtime there, and `postMessage` between main thread and worker.
 :::
 
+## Bootstrapping the store without SQL
+
+*(Unreleased on main, [cratestack#1526](https://github.com/cratestack/cratestack/pull/1526), refs [cratestack#1382](https://github.com/cratestack/cratestack/issues/1382).)*
+
+The two setups above run `create_table_sql` for each model by hand, create no indexes, and cannot tell that the schema has changed since the store was made. `include_embedded_schema!` now also emits a `store` module inside `cratestack_schema` that does all three, so the application runs no SQL of its own:
+
+```rust
+use cratestack::include_embedded_schema;
+
+include_embedded_schema!("schema.cstack");
+
+use cratestack_schema::store;
+
+fn open_store() -> Result<cratestack::RusqliteRuntime, store::BootstrapError> {
+    // Opens (or creates) app.db, creates the tables and indexes, and
+    // records which schema built it. Safe to run on every start.
+    store::open("app.db")
+}
+```
+
+The generated module names `::cratestack::RusqliteRuntime`, `::cratestack::rusqlite` and `::cratestack::rusqlite_backend`, so the crate needs the facade as `cratestack` (on the embedded role, `cratestack = { package = "cratestack-sqlite", ... }`, as the [`embedded-cli`](https://github.com/cratestack/cratestack/tree/main/examples/embedded-cli) example declares it).
+
+| In `cratestack_schema::store` | What it does |
+| --- | --- |
+| `plan()` | The `BootstrapPlan`: the schema's `SCHEMA_SHA256` and the statements, tables first. One `CREATE TABLE IF NOT EXISTS` per model, then one `CREATE [UNIQUE] INDEX IF NOT EXISTS` for each `@unique`, `@@unique` and `@@index`, a `where:` filter included, named as `cratestack migrate` names them. `using:` and `opclass:` are Postgres-only and are dropped. |
+| `bootstrap(&mut conn)` | Creates the schema in one transaction, accepts a store that already matches, and returns `BootstrapError::SchemaMismatch` for one that does not. Returns a `BootstrapOutcome`. |
+| `bootstrap_or_reset(&mut conn)` | The same, but a different schema wipes the database and creates it again. |
+| `open(path)` | `RusqliteRuntime::open(path)`, then `bootstrap`. Returns the runtime. |
+| `open_or_reset(path)` | `RusqliteRuntime::open(path)`, then `bootstrap_or_reset`. |
+
+`BootstrapOutcome` is `Created`, `UpToDate` or `Reset`. `BootstrapError` is `Sqlite`, `Runtime` (the open failed before any SQL ran) or `SchemaMismatch`. The runtime half lives in `cratestack_rusqlite::bootstrap`, reachable as `rusqlite_backend::bootstrap`; `store` re-exports `BootstrapPlan`, `BootstrapOutcome` and `BootstrapError`.
+
+### How the schema check works
+
+The bootstrap creates a small `_cratestack_store` table (`key TEXT PRIMARY KEY, value TEXT NOT NULL`) and records two rows in it: `schema_sha256`, the build's `SCHEMA_SHA256`, and `cratestack_version`. On the next start it compares digests:
+
+- **Equal:** the outcome is `UpToDate`. The statements run again, all `IF NOT EXISTS`, so a missing table or index is created and existing rows stay.
+- **No digest recorded:** the store was made by hand from the same DDL, or before this existed. The outcome is `Created`: existing tables are left alone with their rows, the missing parts are created and the digest is recorded.
+- **Different:** `bootstrap` and `open` fail with `BootstrapError::SchemaMismatch` and **change nothing**. Its `Display` names both digests and the versions. The `_or_reset` forms instead drop **every table and view in the database** (the schema's and any your app added, but not SQLite's own `sqlite_` tables), then create the schema again in the same transaction. The outcome is `Reset`. Use them for a cache that is rebuilt from the server, never for rows that exist only on the device.
+
+The whole bootstrap is one transaction: a statement that fails leaves the database as it was. Only the digest decides a mismatch, not the version, so a CrateStack upgrade that leaves the schema alone does not wipe a store; the version is recorded so a mismatch can say which build wrote the store.
+
+::: warning The digest covers the whole schema
+`SCHEMA_SHA256` hashes the schema's meaning, not its text: a comment, a `///` doc, whitespace or re-ordered declarations do not change it. A server-only edit, such as a policy, an index or a view's SQL, does change it, though no embedded table changed. With `open_or_reset` that wipes the store. Read it as "the schema this build was compiled from", not "the tables".
+:::
+
+`cratestack_rusqlite::bootstrap::stored_schema(&conn)` reads the recorded digest and version without changing anything: `Ok(None)` for a store that was never bootstrapped, otherwise a `StoredSchema { sha256, version: Option<String> }`. It never creates the table.
+
+There is still no `ALTER TABLE` step. A schema change on a device is a mismatch, and the choices are reset or a migration you write yourself.
+
+## Deleting a store
+
+*(Unreleased on main, [cratestack#1526](https://github.com/cratestack/cratestack/pull/1526), refs [cratestack#1382](https://github.com/cratestack/cratestack/issues/1382).)*
+
+SQLite keeps side files next to a database. Removing only `app.db` leaves its `-wal`, `-shm` and `-journal` files behind.
+
+**Native.** `delete_store(path)` removes the `-wal`, `-shm` and `-journal` files and then the database file itself, and ignores a file that is not there, so deleting a store that was never created, or deleting it twice, succeeds. It returns `std::io::Result<()>`. It is `cratestack::delete_store` on the embedded facade and `cratestack_rusqlite::delete_store`; it is not built for `wasm32`.
+
+```rust
+drop(runtime); // close every connection to the store first
+cratestack::delete_store("app.db")?;
+```
+
+Close every connection first. Unix lets you unlink a file another connection has open, which leaves that connection writing to a file nothing can reach; Windows refuses and `delete_store` returns the error. The sidecars go first, so a failure leaves a main file that still opens, not a database whose log has vanished.
+
+**Browser (OPFS).** `opfs::delete_store(name, &OpfsOptions)` does the same through the SAH pool. Inside a Dedicated Worker:
+
+```rust
+use cratestack_rusqlite::opfs;
+
+// Close every RusqliteRuntime on the store first.
+opfs::delete_store("app.db", &opfs::OpfsOptions::default()).await?;
+```
+
+- It removes `app.db-journal`, `-wal`, `-shm` and then `app.db`, and ignores missing files.
+- `options` must name the same `vfs_name` and `directory` the store was opened with. It never wipes the pool (it opens it with `clear_on_init` off) and never changes the default VFS.
+- `OpfsDeleteError::InUse(name)`: a connection to the store is still open in this worker, so the pool refused to remove the file. Nothing it cannot remove is removed.
+- `OpfsDeleteError::Install(OpfsInstallError)`: the pool could not be opened, `NotSupported` on the main thread. A second tab cannot acquire the pool's exclusive handles either; that comes back as an install error, never as a silent delete.
+- `OpfsDeleteError::Vfs(message)`: any other failure.
+
+::: warning Not tested in a browser
+The OPFS `delete_store` is compile-checked for `wasm32-unknown-unknown` and has no browser test: cratestack#1526 records "OPFS in a browser: not done". `InUse` is recognised from the pool's error text (`FileInUse`), and what a second tab does is the PR author's reading of the pool, neither run. Try it in a browser before relying on it.
+:::
+
 ## Filtering, Ordering, Paging
 
 The fluent delegate API mirrors the server side. Field accessors are emitted by `include_embedded_schema!` per model:
