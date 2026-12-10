@@ -225,7 +225,7 @@ procedure ticks(args: TickerArgs): Tick[]
 is the same stream plus a promise that the producer can restart from a cursor, so a **signed** stream can be resumed with
 the `Cratestack-Resume` header. It changes nothing for an unsigned stream and no generated client signature. *(Unreleased on main (after 0.24.0), [cratestack#1563](https://github.com/cratestack/cratestack/pull/1563).)* Its
 `ProcedureRegistry` method takes `resume: Option<ResumeFrom>` and the trait requires a `<name>_cursor(&Item)`, and the Rust
-client resumes with `ResumeTracker` and `resuming(token)`; TypeScript and Dart do not send the header yet. See
+client resumes with `ResumeTracker` and `resuming(token)`; the TypeScript client resumes too (`resume` on `createSealedStreamLink`, *unreleased on main (after 0.24.0)*, [cratestack#1567](https://github.com/cratestack/cratestack/pull/1567)); Dart does not send the header yet. See
 [Resuming a signed stream](./signed-transport#resuming-a-signed-stream) for what is built and what is not.
 
 SSE (`text/event-stream`) is not implemented anywhere in the codebase today — it exists only as a forward-looking note in the RPC transport design doc, not as shipped behavior.

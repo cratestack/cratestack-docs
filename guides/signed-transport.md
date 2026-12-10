@@ -203,9 +203,10 @@ registry.revoke(&kid);
 ::: warning
 **Unreleased on main (after 0.24.0)**, [cratestack#1541](https://github.com/cratestack/cratestack/pull/1541),
 the first slice of [#1012](https://github.com/cratestack/cratestack/issues/1012) (ADR 0006 section 8).
-**The generated clients do not fetch the key set or store the pins yet** (#1012 is open: the Rust
-client has no enrolment flow to hook into, Dart follows). Today the pieces exist on
-both sides, and you join them in your own code.
+**The generated clients do not store the pins yet** (#1012 is open: the Rust
+client has no enrolment flow to hook into). The Rust client and TypeScript can fetch the key set and pin it
+(`fetch_pinned_server_keys`, `fetchPinnedServerKeys`); Dart has no fetch-and-pin yet. You join the pieces in
+your own code.
 :::
 
 A client that verifies the server's sealed responses needs the server's verification keys. Hand
@@ -263,8 +264,9 @@ Tests: `crates/cratestack-cose/tests/keyset.rs`, `crates/cratestack-axum/src/cos
 
 *(Unreleased on main (after 0.24.0), [cratestack#1557](https://github.com/cratestack/cratestack/pull/1557), refs [#1012](https://github.com/cratestack/cratestack/issues/1012).)*
 Rust client, feature `cose`. **Nothing calls these for you:** the Rust client has no enrolment flow, so the caller
-passes the pins from `EnrollResponse.server_key_thumbprints`. The generated TypeScript and Dart clients do not fetch
-or store pins yet.
+passes the pins from `EnrollResponse.server_key_thumbprints`. TypeScript has its own
+[`fetchPinnedServerKeys`](#fetching-and-pinning-from-the-typescript-client); Dart does not fetch or pin yet, and no
+generated client stores pins.
 
 ```rust
 use cratestack_client_rust::{fetch_pinned_server_keys, pin_server_keys};
@@ -326,11 +328,53 @@ const cose = await createCoseClient({
 - **The trust rule is the Rust client's.** A key in the set that was not pinned is not returned, however well it
   verifies. A malformed set or pin, and a set in which none of the keys is pinned, throw `CoseFailure` with code
   `misuse`.
-- **Nothing fetches for you.** Unlike `fetch_pinned_server_keys`, `pinnedServerKeys` takes the bytes: the request,
-  the media type and size checks, and refusing a redirect are yours. Keep the answer small (the Rust fetch accepts
-  at most 16 KiB) and do not follow a redirect to another origin.
+- **`pinnedServerKeys` takes the bytes.** Unlike `fetch_pinned_server_keys`, the request, the media type and size
+  checks, and refusing a redirect are yours with this one. Prefer
+  [`fetchPinnedServerKeys`](#fetching-and-pinning-from-the-typescript-client), which does them.
 - **Nothing stores the pins.** No generated TypeScript client reads the enrolment response or keeps the pins
   ([#1012](https://github.com/cratestack/cratestack/issues/1012) stays open for it and for Dart).
+
+### Fetching and pinning from the TypeScript client
+
+*(Unreleased on main (after 0.24.0), [cratestack#1568](https://github.com/cratestack/cratestack/pull/1568), refs [#1012](https://github.com/cratestack/cratestack/issues/1012).)*
+`fetchPinnedServerKeys(baseUrl, pins, { fetch?, init? })` from `@cratestack/cbor/cose` (Node and browser) is the
+TypeScript twin of `fetch_pinned_server_keys`, with the same rules and refusals. `pins` is the enrolment response's
+`serverKeys`; the result is the `serverKeys` for `createCoseClient`. `pinServerKeys(keyset, pins)` does the pinning
+alone for bytes you already hold (it adds the checks below to `pinnedServerKeys`).
+
+```ts
+import { createCoseClient, fetchPinnedServerKeys, ServerKeysError } from "@cratestack/cbor/cose";
+
+try {
+  // `origin` plus any mount prefix: GETs `${origin}/.well-known/cratestack/cose-keys`.
+  const serverKeys = await fetchPinnedServerKeys(origin, enrolment.serverKeys);
+  const cose = await createCoseClient({ signer, serverKeys, audience: "payments" });
+} catch (error) {
+  if (error instanceof ServerKeysError) console.error(error.code); // "bad-input" | "invalid-response" | "codec"
+  throw error;
+}
+```
+
+- **The request.** A plain `GET` asking for `application/cose-key-set`, with `redirect: "manual"`: no redirect is
+  followed. `options.fetch` replaces the global `fetch`; `options.init` adds a `signal` or a dispatcher, but `method`,
+  `headers`, `redirect` and `body` cannot be overridden. A base URL without a trailing slash keeps its mount prefix.
+- **`invalid-response`** (nothing is pinned): any non-2xx answer, any `Content-Type` other than
+  `application/cose-key-set` (parameters ignored), and a body over `MAX_KEY_SET_BYTES` (16 KiB), which is enforced
+  while the body is read, so an endless body is cut off.
+- **`bad-input`:** `pins` is empty, so the server pinned nothing. **`codec`:** a malformed pin (not 43 characters of
+  canonical unpadded base64url), a tampered or malformed key set, or a set with none of the pinned keys. A bad pin is
+  refused before any request. Note that `pinServerKeys` throws `ServerKeysError` `codec` where `pinnedServerKeys`
+  throws `CoseFailure` `misuse`.
+- **Only pinned keys come back.** A published key whose thumbprint was not pinned is not trusted, however well it
+  verifies; during a rotation pin both keys. The decoder and the thumbprint match are `cratestack-cose`'s, through
+  `pinnedServerKeys`.
+- **Also exported:** `COSE_KEYS_WELL_KNOWN_PATH` (`/.well-known/cratestack/cose-keys`), `COSE_KEY_SET_MEDIA_TYPE`
+  (`application/cose-key-set`) and `MAX_KEY_SET_BYTES`.
+- **Not done:** Dart has no fetch-and-pin (it has no COSE key set decoder yet), and nothing stores the pins.
+
+Tests: `packages/cratestack-cbor/tests/server-keys.test.ts` (URL, accept header, no redirect, rotation, an unpinned,
+tampered, truncated or garbage set, no or bad pins, a 404, a 500, a redirect, a wrong content type, an oversized and
+an endless body).
 
 ## Sign1 devices and Mac0 services on one router
 
@@ -1523,6 +1567,8 @@ for await (const tick of runtime.stream<Tick>("procedure.ticks", { count: 100 })
   call that asked for `application/cbor-seq`; it now seals it as a chain stream. A `text/event-stream` call still
   throws `misuse`, and a `GET` still cannot be sealed ([#1407](https://github.com/cratestack/cratestack/issues/1407)).
 - **Sign1 only.** A Mac0 client throws `misuse` before anything is sent (a Mac0 holder could forge a chain).
+- **Resuming** *(unreleased on main (after 0.24.0))*: all three take `resume: { tracker?, from? }` to continue a dropped
+  `@stream(resumable)`, see [Resuming from the TypeScript client](#resuming-from-the-typescript-client).
 
 **What the reader gets.**
 
@@ -2179,7 +2225,9 @@ sealer).
 refs [#1019](https://github.com/cratestack/cratestack/issues/1019) (ADR 0006 section 6). The server and schema
 half landed first. Since [cratestack#1563](https://github.com/cratestack/cratestack/pull/1563) the generated `ProcedureRegistry` hands a producer its cursor
 ([What a generated producer writes](#what-a-generated-producer-writes)) and the **Rust client** resumes
-([Resuming from the Rust client](#resuming-from-the-rust-client)). TypeScript and Dart do not send the header yet;
+([Resuming from the Rust client](#resuming-from-the-rust-client)). The **TypeScript client** resumes too, since
+[cratestack#1567](https://github.com/cratestack/cratestack/pull/1567)
+([Resuming from the TypeScript client](#resuming-from-the-typescript-client)). Dart does not send the header yet;
 see [what is not built yet](#what-is-not-built-yet).
 :::
 
@@ -2349,11 +2397,76 @@ Tests: `crates/cratestack-api/tests/cose_client_resume_rest.rs` and `cose_client
 of 100 resumes with items 81 to 100 exactly and the chain verifies; a resumed stream is resumable in turn; the three
 refusals), `crates/cratestack-cose/tests/chain_resume_verify.rs`, and the codegen tests in `cratestack-macros`.
 
+#### Resuming from the TypeScript client
+
+*(Unreleased on main (after 0.24.0), [cratestack#1567](https://github.com/cratestack/cratestack/pull/1567), refs [#1019](https://github.com/cratestack/cratestack/issues/1019).)*
+`@cratestack/cbor/cose` (Node and browser) resumes a dropped signed stream as the Rust client does. The hash and the
+count are the shared Rust verifier's (through the napi addon or WASM); TypeScript only moves the checkpoint and
+base64url-encodes it. A `resume: { tracker?, from? }` option is taken by `createSealedStreamLink` (RPC),
+`createSealedFetch` (REST) and `sealedFetch`; it is a property of the link, not of a generated method signature.
+
+```ts
+import {
+  createSealedStreamLink,
+  ResumeToken,
+  ResumeTracker,
+} from "@cratestack/cbor/cose";
+
+// 1. Record the resumable checkpoints of every signed stream this link reads.
+const tracker = new ResumeTracker();
+const first = new CratestackRpcRuntime(origin, {
+  links: [createSealedLink({ cose, contracts: OP_CONTRACTS })],
+  streamLinks: [createSealedStreamLink({ cose, contracts: OP_CONTRACTS, resume: { tracker } })],
+});
+try {
+  for await (const tick of first.stream<Tick>("procedure.ticks", { count: 100 })) { /* verified */ }
+} catch {
+  // the connection dropped
+}
+
+// 2. Take the latest checkpoint that verified (after the stream failed or ended).
+const token: ResumeToken | undefined = tracker.latest();
+
+// 3. Repeat the same call (operation, arguments, identity) on a link that resumes from it.
+if (token !== undefined) {
+  const again = new CratestackRpcRuntime(origin, {
+    links: [createSealedLink({ cose, contracts: OP_CONTRACTS })],
+    streamLinks: [
+      createSealedStreamLink({ cose, contracts: OP_CONTRACTS, resume: { tracker, from: token } }),
+    ],
+  });
+  for await (const tick of again.stream<Tick>("procedure.ticks", { count: 100 })) { /* items after token.seq */ }
+}
+```
+
+- **`ResumeTracker`** (`latest()`) keeps the latest resumable checkpoint that verified, and records it only after the
+  items it covers were handed to the stream's reader, which may not have read them yet: read `latest()` once the
+  stream failed or ended. A caller that stops early compares `token.seq` with the items it consumed.
+- **`ResumeToken`** has `seq` (the items it covers), `headerValue()` (the `Cratestack-Resume` value, base64url without
+  padding), `checkpoint` (a `CoseResumeCheckpoint`, `{ frame, seq, hash }`) and `ResumeToken.fromCheckpoint(..)` to
+  keep one across a restart. `fromCheckpoint` checks nothing: the server refuses a checkpoint it did not sign for the
+  call, and the verifier one with another count or hash. `RESUME_HEADER` is `cratestack-resume`.
+- **`resume.from`** sends `Cratestack-Resume` and seeds the verifier from the token's count and hash, so a resumed
+  chain **keeps verifying**; the stream yields only the items after `seq`, and is resumable in turn (give it a
+  tracker). A continuation that is not the one asked for ends the stream with `CoseFailure` `rejected`; `from` on a call
+  that asks for no signed stream is `misuse`. The server's refusals are the `400`s above (a forged or other-operation
+  checkpoint, a procedure that is not `@stream(resumable)`).
+- **The pieces, for a transport of your own.** `CoseStreamOpener.resumeCheckpoint` is the latest checkpoint that
+  verified and carried a resume token (`{ frame, seq, hash }`, or `undefined`), and `client.openStream(binding,
+  sealedRequest, status, type, resume)` takes one back as its optional last argument (`@cratestack/cbor-node` and
+  `@cratestack/cbor-web`; `CoseResumeCheckpoint` is in `@cratestack/ts-types`). A malformed object is `misuse`.
+- **Not wired:** `createSealedSubscriptions` takes no `resume` option, so a subscription read as a chain does not
+  resume. Dart still does not resume.
+
+Tests: `packages/cratestack-cbor/tests/` against the napi verifier, and the `resume` section of the shared
+`chain.json` vectors (a dropped stream, the kept checkpoint, the resumed request and its continuation, negative
+continuations), which the Rust, napi, WASM and TypeScript conformance suites check.
+
 #### What is not built yet
 
-- **TypeScript and Dart clients** do not send `Cratestack-Resume`, so there is no resume call surface there. A
-  TypeScript chain already verifies a checkpoint that carries a `resume` token (the verifier is the shared Rust one);
-  Dart verifies no chain. No generated client changes shape.
+- **The Dart client** does not send `Cratestack-Resume`, so there is no resume call surface there; Dart verifies no
+  chain. TypeScript resumes streams, not subscriptions (`createSealedSubscriptions` is not wired). No generated
+  client changes shape.
 - **`@stream(checkpoint: N)`**, resuming unsigned streams, and keyset producers over `@@paged` (the producer writes its
   own keyset). MCP is exempt (ADR 0002 D5).
 
@@ -2460,11 +2573,11 @@ exports of the verifier. The Flutter FFI decoder frames and classifies but does 
   and Mac0 services at once was not possible; *(unreleased on main (after 0.24.0))* use
   [`CompositeEnvelope`](#sign1-devices-and-mac0-services-on-one-router). Under it, a response to an
   unsigned request is a `500` unless `.unsigned_reply(..)` is set.
-- **Clients do not fetch the server's key set yet.** The key set is published and the pins are
-  carried in the enrolment response *(unreleased on main (after 0.24.0))*, but no generated client
-  fetches the set or stores the pins ([#1012](https://github.com/cratestack/cratestack/issues/1012)
-  is open); the Rust client has `fetch_pinned_server_keys` and TypeScript has `pinnedServerKeys` for
-  code of your own; see
+- **Clients do not store the server's pins, and Dart does not fetch the key set.** The key set is published and the
+  pins are carried in the enrolment response *(unreleased on main (after 0.24.0))*, but no generated client
+  stores the pins ([#1012](https://github.com/cratestack/cratestack/issues/1012)
+  is open); the Rust client has `fetch_pinned_server_keys` and TypeScript has `fetchPinnedServerKeys` (and
+  `pinnedServerKeys` for bytes) for code of your own, Dart has neither; see
   [Publishing the server's keys and pinning them](#publishing-the-servers-keys-and-pinning-them).
 - **The generated clients carry no signing code of their own.** ADR 0006 §11 has Dart and
   TypeScript use the Rust implementation rather than a second one, so a Dart or Flutter app seals
