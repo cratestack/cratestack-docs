@@ -189,6 +189,18 @@ A `Uuid` may be CBOR text or 16 bytes in a unary body's `{ id }` and `input` and
 
 A malformed batch envelope (body that isn't a sequence of frames) returns `400`.
 
+### A streamed batch (`application/cbor-seq`)
+
+*(Unreleased on main, [cratestack#1000](https://github.com/cratestack/cratestack/issues/1000).)* Send `Content-Type: application/cbor-seq` with one CBOR `RpcRequest` per item instead of an array. The server dispatches each item as it arrives and answers with a cbor-seq of `RpcResponseFrame`s, one per request item in request order, each written as it completes. Use it to flush a large queue without building the whole array first. The array forms are unchanged.
+
+- **Partial failure** fails only its frame (an `error` frame), as in the array form.
+- **A failure of the stream** (a malformed or truncated body, an item that is not an `RpcRequest`, more than 1000 items, a body past the router's size limit) ends the response with the in-band `Tag(48900, RpcErrorBody)` item. Frames answered before it stand; none after it was dispatched. The status is `200` once the first byte is written.
+- **Limits** are enforced as bytes arrive: 1000 items (the 1001st is refused, not dispatched, where the array form refuses the whole array before running anything) and the router's body limit on the whole stream (2 MiB by default; pass a larger `body_limit_bytes` for big queues).
+- **Authentication** happens once, before the body is read, against an empty body: a provider that binds the body hash cannot verify a streamed upload.
+- **Clients:** Rust `RpcClient::batch_cbor_seq` and `batch_cbor_seq_streaming`, TypeScript `runtime.batchSeq(requests)` (an `AsyncIterable`), Dart `adapter.batchSeq(requests)` (a `Stream`). They need the CBOR codec. The body is built from the frames you pass and sent as one request body; the answers are yielded as they arrive.
+
+The wire contract is [ADR 0005's cbor-seq batch upload amendment](/internals/rpc-transport-adr#amendment-the-cbor-seq-batch-upload).
+
 ## Streaming — `Accept: application/cbor-seq`
 
 List-return procedures (those declared as `... : T[]`) get `OpKind::Sequence` from the macro and negotiate over the **same** `POST /rpc/{op_id}` route as unary. Switch by content negotiation:
@@ -440,7 +452,7 @@ HTTP status codes match the error category. Clients that catch by status work un
 
 An `AuthProvider` refusal adds top-level members next to these three and may send `WWW-Authenticate` (see [Refusing a request](./auth-provider#refusing-a-request)); every generated client keeps them, typed *(since 0.17.1, [cratestack#1243](https://github.com/cratestack/cratestack/issues/1243))*: see [Reading a refusal in a generated client](./auth-provider#reading-a-refusal-in-a-generated-client). A step-up refusal (code `unauthenticated`, `error: "insufficient_user_authentication"`, unary or in a batch frame) is typed as `StepUpRequired` *(since 0.17.1, [cratestack#1244](https://github.com/cratestack/cratestack/issues/1244))*: see [A step-up refusal in a generated client](./auth-provider#a-step-up-refusal-in-a-generated-client).
 
-A CBOR request body is exactly one item. Bytes after the first item are refused with `400`, as a JSON body with trailing characters already was: `invalid_argument` on `/rpc/{op_id}` and `/rpc/batch` (`CODEC_ERROR` on a REST route), with the public message `invalid request payload`. The operator-facing detail reads `failed to decode CBOR body: N bytes left unconsumed after the value`. Trailing bytes were silently ignored before *(Since 0.16.0, [cratestack#1153](https://github.com/cratestack/cratestack/issues/1153).)* Send one item per body: `application/cbor-seq` is a response format, not a request one.
+A CBOR request body is exactly one item. Bytes after the first item are refused with `400`, as a JSON body with trailing characters already was: `invalid_argument` on `/rpc/{op_id}` and `/rpc/batch` (`CODEC_ERROR` on a REST route), with the public message `invalid request payload`. The operator-facing detail reads `failed to decode CBOR body: N bytes left unconsumed after the value`. Trailing bytes were silently ignored before *(Since 0.16.0, [cratestack#1153](https://github.com/cratestack/cratestack/issues/1153).)* Send one item per body, except on `/rpc/batch`, which also takes `Content-Type: application/cbor-seq` (one `RpcRequest` per item): see [A streamed batch](#a-streamed-batch-application-cbor-seq).
 
 `resource_exhausted` (REST `TOO_MANY_REQUESTS`, HTTP 429) and `unavailable` (REST `UNAVAILABLE`, HTTP 503) arrived in 0.11.0 alongside the additive `CratestackError::TooManyRequests` variant ([#846](https://github.com/cratestack/cratestack/issues/846)). This matters most for `/rpc/batch`: that response is always HTTP 200 and the per-frame status is synthesized from the code, so before the arm existed a throttled frame surfaced as a synthetic 500. `@cratestack/link-batch`'s `errorStatus` now maps `resource_exhausted` to 429.
 
