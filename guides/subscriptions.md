@@ -142,7 +142,7 @@ A `db = None` schema that declares a topic has a `Cratestack` that is `Clone` bu
 
 *Since 0.20.4, [cratestack#1378](https://github.com/cratestack/cratestack/issues/1378): the server and the generated Rust, TypeScript and Dart clients.*
 
-A service that requires [signed requests](./signed-transport) cannot stream to a signed client, because a stream cannot be sealed. Mark a subscription procedure `@frames(unsigned)` to let it open signed:
+A service that requires [signed requests](./signed-transport) cannot stream a subscription to a signed client, because a stream cannot be sealed. (A `@stream` list procedure is different: the Rust client reads it as a [verified chain](./signed-transport#reading-a-signed-stream-from-the-rust-client).) Mark a subscription procedure `@frames(unsigned)` to let it open signed:
 
 ```text
 subscription procedure roomMessages(args: RoomArgs): RoomEvent
