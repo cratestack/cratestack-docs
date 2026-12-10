@@ -1,6 +1,6 @@
 ---
 title: Composite Keys
-description: Multi-column `@@id([...])` primary keys and `@@unique([...])` unique constraints — syntax, emitted DDL, and current codegen support.
+description: Multi-column `@@id([...])` primary keys and `@@unique([...])` unique constraints — syntax, emitted DDL, and and what the macros support.
 ---
 
 # Composite Keys
@@ -58,19 +58,80 @@ rely on reordering a `@@id([...])` list to produce a migration.
 for it, and `cratestack check` validates the field list at authoring
 time. Both backends are covered.
 
-### Not usable in a running app yet
+### Typed Postgres builders *(unreleased on main, after 0.24.0, [cratestack#1565](https://github.com/cratestack/cratestack/pull/1565), refs [#1449](https://github.com/cratestack/cratestack/issues/1449))*
 
-`include_server_schema!`, `include_embedded_schema!`, and
-`include_client_schema!` all reject any model declaring `@@id([...])`
-with a compile error — all three entry macros share the same schema
-loader (`parse_schema_literal`), which runs this rejection unconditionally
-before any macro-specific codegen — because query builders, axum/RPC
-routing, and all three client generators (`cratestack-client-rust`
-/ `-dart` / `-typescript`) still assume exactly one scalar `@id` column
-throughout. A schema using `@@id([...])` today is authorable and
-migratable, but not yet loadable by a server, embedded app, or generated
-client. Track [issue #136](https://github.com/cratestack/cratestack/issues/136)
-for status.
+A model declaring `@@id([...])` compiles with
+`include_server_schema!("…", db = Postgres)` and nowhere else. The macro
+generates a key struct, `<Model>Key`, in `models`, with one public named
+field per key column in declaration order, a `new(..)` constructor and
+`From<(A, B)>` for a tuple. It implements `PgKey`
+(`cratestack-sqlx`, re-exported by `cratestack-pg`), the bound the
+single-row builders take in place of a scalar key.
+
+From `crates/cratestack-pg/tests/fixtures/composite_key.cstack`:
+
+```cstack
+model JobTransition {
+  jobId Int
+  seq Int
+  state String
+  note String?
+
+  @@id([jobId, seq])
+
+  @@allow("read", auth() != null)
+  @@allow("create", auth() != null)
+  @@allow("update", auth() != null)
+  @@allow("delete", auth().id == 1)
+}
+```
+
+From `crates/cratestack-pg/tests/composite_key.rs`:
+
+```rust
+use cratestack_schema::models::JobTransitionKey;
+
+let db = cratestack_schema::Cratestack::builder(pool.clone()).build();
+
+// Both forms name the same row.
+let found = db.job_transition()
+    .find_unique(JobTransitionKey::new(1, 2))
+    .run_in_tx(&mut tx, &ctx)
+    .await?;
+let by_tuple = db.job_transition().find_unique((2, 1).into()).run_in_tx(&mut tx, &ctx).await?;
+
+db.job_transition()
+    .update(JobTransitionKey::new(1, 2))
+    .set(UpdateJobTransitionInput { state: Some("done".to_owned()), ..Default::default() })
+    .run_in_tx(&mut tx, &ctx)
+    .await?;
+
+// The scoped path takes the same key; policies still gate it.
+let scoped = db.job_transition().bind(operator(2));
+scoped.delete(JobTransitionKey::new(5, 1)).run().await; // denied by @@allow("delete", …)
+```
+
+`find_unique`, `create`, `update`, `delete` and `upsert` take the key on
+the pool, on `bind(ctx)` and in `run_in_tx`. `claim` and the
+`update_many` / `delete_many` / `insert_if_absent` paths use the whole
+key, and `find_many` orders by every key column as the tie-break. Policies,
+the `@version` probe and the audit before-image are keyed on every key
+column.
+
+### What is still not supported
+
+- **No wire surface.** A composite model gets no REST routes, no RPC
+  operations, no `OPS` / `ROUTE_TRANSPORTS` entry and no generated client
+  method, in any of the three client generators.
+- **Only `db = Postgres`.** `include_server_schema!(…, db = None)`,
+  `include_embedded_schema!` (SQLite), `include_client_schema!` and the CLI
+  generators (`generate-typescript`, `generate-dart`, …) still reject
+  `@@id([...])` with a compile or generator error that points at
+  [issue #1449](https://github.com/cratestack/cratestack/issues/1449).
+- **Batch operations keep the scalar key bound.** Passing a composite key
+  to one is a compile error.
+- **No composite foreign keys.** A relation still names exactly one local
+  field and one reference.
 
 ## `@@unique([...])` — composite unique constraint
 
@@ -79,9 +140,9 @@ ON <table> (<col1>, <col2>)` for each declared `@@unique([...])`, on both
 Postgres and SQLite — the same DDL a hand-written unique index would
 produce. `cratestack check` validates it the same way as `@@id([...])`.
 
-Unlike `@@id`, this one compiles through codegen without complaint —
-there's no ORM-level feature depending on it yet, so there's nothing to
-reject.
+Unlike `@@id`, this one compiles through every entry macro without
+complaint — there's no ORM-level feature depending on it yet, so there's
+nothing to reject.
 
 `@@unique([...])` also accepts a `where: "<sql predicate>"` argument,
 declaring a **partial** unique index — and that is the one case where a
@@ -170,9 +231,10 @@ before. Only external code that `match`es `ConflictTarget`
 **exhaustively without a wildcard arm** needs a `_ =>` arm added.
 :::
 
-There's still no query-builder helper for "look up by this tuple" —
-finding a row by its composite unique key is a hand-written `WHERE`
-clause — but upserting on one is fully supported today.
+There's still no query-builder helper for "look up by this tuple" on a
+composite `@@unique` — finding a row by it is a hand-written `WHERE`
+clause — but upserting on one is fully supported today. (A composite
+`@@id` does have one: the [`<Model>Key`](#typed-postgres-builders-unreleased-on-main-after-0-24-0-cratestack-1565-refs-1449) builders above.)
 
 ## Read Next
 
