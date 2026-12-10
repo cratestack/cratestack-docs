@@ -27,6 +27,7 @@ const documentation: DefaultTheme.SidebarItem[] = [
     items: [
       { text: "Quickstart", link: "/getting-started/quickstart" },
       { text: "Auth Provider", link: "/guides/auth-provider" },
+      { text: "Bring your own auth library", link: "/guides/bring-your-own-auth" },
       { text: "Step-up examples", link: "/guides/step-up-examples" },
     ],
   },
@@ -106,6 +107,7 @@ const documentation: DefaultTheme.SidebarItem[] = [
       { text: "Composite Keys", link: "/reference/composite-keys" },
       { text: "Scalars", link: "/reference/scalars" },
       { text: "Auth Support Matrix", link: "/reference/auth-support-matrix" },
+      { text: "Error envelope", link: "/reference/error-envelope" },
       { text: "Crypto Provider", link: "/reference/crypto" },
       { text: "Views", link: "/reference/views" },
       { text: "Multi-file Schemas", link: "/reference/multi-file-schemas" },

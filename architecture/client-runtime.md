@@ -1017,7 +1017,7 @@ The generated Dart APIs do not change. Only the Rust runtime config changes.
 The most important client-side features that still are not implemented end-to-end are:
 
 1. a raw exported ABI wrapper for direct Dart FFI consumers
-2. COSE envelope support through the Flutter wrapper (the Rust runtime seals and opens since cratestack#1007; the Flutter mirror still rejects an envelope until P1)
+2. COSE envelope support through the Flutter wrapper (the Rust runtime seals and opens since cratestack#1007; the Flutter mirror seals and opens unary calls on `main` *(unreleased, after 0.24.0, cratestack#1551)*, and streams under an envelope are refused until cratestack#1009)
 3. request signing and canonicalization on the runtime path
 4. generated typed Rust client output comparable to the generated Dart package output
 5. a public Flutter or Dart-facing persisted-state API
@@ -1025,7 +1025,7 @@ The most important client-side features that still are not implemented end-to-en
 7. a first-class typed remote-error surface in the generated Dart APIs
 8. fully selection-aware response typing when `fields`, `include`, and `includeFields[path]` narrow or reshape payloads
 
-### 3. Signed or Enveloped Transport (Rust runtime; Flutter mirror pending)
+### 3. Signed or Enveloped Transport (Rust runtime; Flutter mirror unary only)
 
 Use when:
 
@@ -1037,7 +1037,7 @@ Intended config:
 1. codec: `cbor` (an envelope wraps CBOR, so `json` is refused)
 2. envelope: `cose_sign1` or `cose_mac0`
 
-The Rust runtime implements it (cratestack#1007): `RuntimeHandle::with_envelope(config, envelope, contracts)` takes the keys out of band, and `RuntimeHandle::new` with an envelope in the config but none supplied is a `BadInput` that says so. See [Signed transport](../guides/signed-transport.md#the-rust-client). The Flutter mirror in `cratestack-client-flutter` stays guarded until P1, so the generated Dart API does not need another architecture change when it lands.
+The Rust runtime implements it (cratestack#1007): `RuntimeHandle::with_envelope(config, envelope, contracts)` takes the keys out of band, and `RuntimeHandle::new` with an envelope in the config but none supplied is a `BadInput` that says so. See [Signed transport](../guides/signed-transport.md#the-rust-client). *(Unreleased on main (after 0.24.0), [cratestack#1551](https://github.com/cratestack/cratestack/pull/1551), refs [#1011](https://github.com/cratestack/cratestack/issues/1011).)* The Flutter mirror in `cratestack-client-flutter` now builds one the same way: `FlutterRuntime::with_envelope(config, &FlutterClientEnvelope, OP_CONTRACTS)` (feature `cose`, which also turns on `cratestack-client-rust/cose`) hands the envelope to `RuntimeHandle::with_envelope`, so a signed unary call works in Sign1 and Mac0 (`FlutterRuntimeEnvelope` gains `CoseMac0`). `config.transport.envelope` must name the envelope's mode, the codec must be CBOR and raw requests must be RPC ones, each a `BadInput` otherwise; `FlutterRuntime::new` still refuses a config that names an envelope, pointing at `with_envelope`. **A stream under an envelope is still refused** as `envelope_streams_unsupported` until client verification of chain mode ([#1009](https://github.com/cratestack/cratestack/issues/1009)). The generated Dart API needs no architecture change.
 
 ## Streaming surfaces
 

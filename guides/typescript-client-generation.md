@@ -353,6 +353,78 @@ Two argument types get dedicated generated shapes rather than a plain scalar map
 
 *(since 0.19.4)* The generated `models.ts` also carries `CursorPageInput` (`{ limit: number | null; cursor: string | null; }`) and `CursorPage<T>` (`{ items: T[]; nextCursor?: string | null }`), `PageInfo.nextCursor?`, and `cursor?: string` on `CratestackFetchQuery` and `CratestackRpcListQuery`, in the default, `--swr` and tanstack/rtk layouts. `""` starts at the first page; see [Cursor pagination](./pagination#cursor-pagination).
 
+### Choosing the wire codec
+
+::: warning
+**Unreleased on main (after 0.24.0)**, [cratestack#1543](https://github.com/cratestack/cratestack/pull/1543)
+(closes [#996](https://github.com/cratestack/cratestack/issues/996)). Additive. Through 0.24.0 a REST
+client could only speak JSON.
+:::
+
+The generated REST runtime takes a `codec` option, in every REST preset (plain, `--swr`, `--tanstack`,
+`--rtk` and `--refine` all call through the runtime):
+
+```ts
+const client = new ExampleBlogClientClient("https://api.example.com", {
+  basePath: "/cstack",
+  codec: "cbor", // "json" (the default), "cbor", or your own CratestackRestCodec
+});
+```
+
+- **`"json"` is the default**, unlike RPC, where CBOR is. A client that passes nothing is byte-identical
+  on the wire to one generated before, and `@cratestack/cbor` stays an optional peer dependency, not a
+  dependency.
+- **`"cbor"`** loads `@cratestack/cbor` with a dynamic `import()` on first use. Without the package the
+  call rejects, before anything is sent, with a message naming it, and the next call tries the load
+  again. `createCborRestCodec()` and `jsonRestCodec` are exported if you want to build on them.
+- **A custom codec** is a `CratestackRestCodec`: `{ contentType, encode, decode }`, the shape of RPC's
+  `CratestackRpcCodec`. Its `contentType` is sent as `Accept` and, when there is a body, as
+  `Content-Type`; a response in that type is decoded by the codec, including the error envelope behind
+  `CratestackHttpError`. The server must serve that type (its `CodecSet`).
+- **Limits.** `compactKeys` is JSON-only and stays inert under a non-JSON codec, and `prepare()` /
+  `executePrepared()` always speak JSON. A `Bytes` field travels as a CBOR byte string and a `bigint` or
+  `Decimal` as its canonical string, as on RPC.
+
+### Streaming a list-returning procedure
+
+::: warning
+**Unreleased on main (after 0.24.0)**, [cratestack#1548](https://github.com/cratestack/cratestack/pull/1548)
+(closes [#997](https://github.com/cratestack/cratestack/issues/997)). Additive. Needs the optional
+`@cratestack/cbor` peer: items are CBOR whatever `codec` the request uses. Streaming is **not signed**.
+:::
+
+The server already answers a REST procedure that returns a plain list as `application/cbor-seq`. Every
+procedure declared `T[]` (not `Page<T>`) now gets a `<name>Stream` sibling next to the buffered `<name>`:
+
+```ts
+// buffered, as before: Promise<Item[]>
+const all = await client.procedures.listItems({ limit: 100 });
+
+// streamed: AsyncIterable<Item>, each item as soon as its bytes arrive
+for await (const item of client.procedures.listItemsStream({ limit: 100 })) {
+  render(item);
+}
+```
+
+- **Request.** `Accept: application/cbor-seq`, sent on the first `next()`. Under the hood it is
+  `CratestackRuntime.stream(method, path, options)`. Items go through the same revival (`Decimal`,
+  `bigint`, `Uuid`, `Bytes`) as the buffered call.
+- **Errors.** A non-2xx answer throws `CratestackHttpError` from the first `next()`. A mid-stream error
+  item (`Tag(48900)`) throws `CratestackRestStreamError` after the items already yielded (`code`,
+  `details`, `body`, `extra`, `domain`). A dropped connection, a body that ends inside an item and
+  malformed CBOR throw `CratestackRestTransportError`. Your own abort passes through as the abort.
+- **Stopping early** cancels the response. A server that answers with one buffered JSON or CBOR array
+  is read in full and replayed item by item, so a plain `T[]` procedure without `@stream` works but
+  gains no latency (see [RPC transport](./rpc-transport#path-1c-typescript-rest-client-via-procedure-stream)).
+- **Presets.** Plain gets the client method. `--swr` gets a function `<name>Stream(runtime, args,
+  options)` in `src/swr/procedures.ts` and no hook (a cache entry holds one value). `--tanstack`, `--rtk`
+  and `--refine` add nothing; call the method on the client, as each generated file says.
+- **Only when needed.** A package gets the scanner and stream files only when its schema has a
+  list-returning procedure.
+- **Not streamed:** model `list` routes (the server does not stream them), signed streams, `compactKeys`.
+- **Name collision.** A procedure named `<x>Stream` beside one named `<x>` collides, and nothing
+  checks for it yet. Rename one of them.
+
 ### TanStack Query hooks
 
 ```tsx
@@ -519,7 +591,7 @@ const client = new ExampleWidgetClientClient("https://api.example.com", {
 
 **`Uuid` over CBOR** *(Since 0.19.6, [cratestack#1359](https://github.com/cratestack/cratestack/issues/1359))*. A server writes a `Uuid` as a 16-byte CBOR string, while the generated TypeScript type is `string`. The generated `wireShapes` registry carries `uuidKeys`, and the runtime (the `--swr` layout keeps its own copy) revives a 16-byte `Uint8Array` into the canonical lowercase hyphenated string in fields, optional and list fields, nested `type`s, and a bare `Uuid` procedure return (the `"uuid"` scalar kind of `reviveWireScalar`). A string passes through, so JSON and servers from before the fix are unaffected. A `Uint8Array` of any other length, or any other value, throws `TypeError: Uuid field Type.field: expected a UUID string or 16 bytes, got ...` rather than yielding a wrong id. The client still *sends* a `Uuid` as CBOR text, which servers accept since 0.19.6. Items yielded by the user-level `runtime.stream()` are raw decoded values, so a `Uuid` there is still a `Uint8Array`. **Skew:** a new client against a server at 0.19.5 or older has its requests refused (`unexpected type string ... expected bytes`), so upgrade the server first; a new server against an old client accepts requests but the client mis-decodes responses, so regenerate it. REST is JSON in the generated client and needs nothing.
 
-This is no longer a TypeScript-specific asymmetry — Rust (`cratestack-client-rust`), Dart (`cratestack_cbor`, issue [#563](https://github.com/cratestack/cratestack/issues/563)), and TypeScript RPC clients all default to CBOR now. Only REST-transport TypeScript clients are unaffected: `rest-runtime.ts.j2` has no codec seam, so a REST client stays JSON-only.
+This is no longer a TypeScript-specific asymmetry — Rust (`cratestack-client-rust`), Dart (`cratestack_cbor`, issue [#563](https://github.com/cratestack/cratestack/issues/563)), and TypeScript RPC clients all default to CBOR now. A REST-transport TypeScript client stays on JSON unless you ask: through 0.24.0 it had no codec seam, and *(unreleased on main (after 0.24.0))* it takes `codec: "cbor"`, opt-in (see [Choosing the wire codec](#choosing-the-wire-codec)).
 
 ### Platform support
 
@@ -547,7 +619,7 @@ This is no longer a TypeScript-specific asymmetry — Rust (`cratestack-client-r
 :::
 
 ::: warning
-  **Windows arm64 is not supported for generated RPC clients** *(Since 0.18.0, [cratestack#1281](https://github.com/cratestack/cratestack/pull/1281))*. A generated RPC client depends on `@cratestack/cbor`, which resolves to `@cratestack/cbor-node` in Node, and that has no prebuild for this target. The runtime imports it at the top level, so passing `codec: jsonRpcCodec` does not help: the import fails before your code runs. Up to 0.17.2, `--no-native-cbor` was the workaround; it is removed. REST-transport clients are unaffected.
+  **Windows arm64 is not supported for generated RPC clients** *(Since 0.18.0, [cratestack#1281](https://github.com/cratestack/cratestack/pull/1281))*. A generated RPC client depends on `@cratestack/cbor`, which resolves to `@cratestack/cbor-node` in Node, and that has no prebuild for this target. The runtime imports it at the top level, so passing `codec: jsonRpcCodec` does not help: the import fails before your code runs. Up to 0.17.2, `--no-native-cbor` was the workaround; it is removed. REST-transport clients are unaffected unless they opt in to `codec: "cbor"` or call a `<name>Stream` method *(unreleased on main (after 0.24.0))*, which load `@cratestack/cbor` too.
 :::
 
 ::: warning
