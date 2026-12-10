@@ -776,15 +776,16 @@ section was silent, each the conservative option:
    different position the client's verifier rejects, and stripping it restarts the stream, which the verifier also
    detects: a denial, not a forgery.
 
-Not built: the generated `ProcedureRegistry` does not give a producer its cursor yet, no client sends the header
-(Rust, TypeScript and Dart), `@stream(checkpoint: N)`, resuming unsigned streams, signed subscriptions. User-facing
-description: [Resuming a signed stream](/guides/signed-transport#resuming-a-signed-stream).
+*Update, unreleased on main (after 0.24.0), [cratestack#1563](https://github.com/cratestack/cratestack/pull/1563).* The generated `ProcedureRegistry`
+now gives a producer its cursor (`resume: Option<ResumeFrom>` plus a required `<name>_cursor(&Item)`), and the Rust client
+sends the header (`ResumeTracker`, `ResumeToken`, `resuming`). Not built: TypeScript and Dart clients sending the header,
+`@stream(checkpoint: N)`, resuming unsigned streams. User-facing description: [Resuming a signed stream](/guides/signed-transport#resuming-a-signed-stream).
 
 **Subscriptions:** SSE is text, so binary COSE would need base64 (+33%). Signed subscriptions get a
 `GET` cbor-seq binding in chain mode with a time-based cadence, rather than signing over SSE.
 
 *Implementation status (unreleased on main, after 0.24.0, [cratestack#1561](https://github.com/cratestack/cratestack/pull/1561), refs [#1020](https://github.com/cratestack/cratestack/issues/1020)); the decision above is unchanged.*
-The client opts in with `Accept: application/vnd.cratestack.cose-seq+cbor-seq` (no schema syntax; `@frames(chain)` stays reserved), on REST and RPC. The `ready` frame is checkpointed at once, a quiet subscription on the 2 s interval (keep-alive `null`s are chain items), and the terminal checkpoint is mandatory. Mac0 gets a sealed `406`; SSE and `@frames(unsigned)` are unchanged. The Rust client reads an unmarked subscription as a chain under `Auto` and `CborSeq` with a Sign1 envelope and the CBOR codec; TypeScript and Dart do not yet. See [Signed subscriptions in chain mode](/guides/signed-transport#signed-subscriptions-in-chain-mode).
+The client opts in with `Accept: application/vnd.cratestack.cose-seq+cbor-seq` (no schema syntax; `@frames(chain)` stays reserved), on REST and RPC. The `ready` frame is checkpointed at once, a quiet subscription on the 2 s interval (keep-alive `null`s are chain items), and the terminal checkpoint is mandatory. Mac0 gets a sealed `406`; SSE and `@frames(unsigned)` are unchanged. The Rust client reads an unmarked subscription as a chain under `Auto` and `CborSeq` with a Sign1 envelope and the CBOR codec; The TypeScript client does too, over RPC only ([cratestack#1562](https://github.com/cratestack/cratestack/pull/1562)); Dart does not yet. See [Signed subscriptions in chain mode](/guides/signed-transport#signed-subscriptions-in-chain-mode).
 
 ### 7. Uploads: signing the offline queue
 
