@@ -987,6 +987,8 @@ one of the existing error codes with an `envelope_*` `remote_code`
 `envelope_unverified`, `envelope_seal`, `envelope_open`, `envelope_unexpected_payload_type`,
 `envelope_streams_unsupported`, `envelope_unsigned_frames_refused` *(since 0.20.4)*).
 
+**The Flutter runtime** *(unreleased on main (after 0.24.0), [cratestack#1551](https://github.com/cratestack/cratestack/pull/1551), refs [#1011](https://github.com/cratestack/cratestack/issues/1011))*. `cratestack-client-flutter` (feature `cose`) has `FlutterRuntime::with_envelope(config, &FlutterClientEnvelope, OP_CONTRACTS)`, which hands the envelope to `RuntimeHandle::with_envelope`, so one implementation seals. A signed unary call works in Sign1 and Mac0; `FlutterRuntimeEnvelope` gains `CoseMac0`. The config must name the envelope's mode, the codec must be CBOR and raw requests must be RPC ones, else `BadInput`. `FlutterRuntime::new` still refuses a config that names an envelope, with a `BadInput` that points at `with_envelope`. **A stream under an envelope is refused** as `envelope_streams_unsupported` until [#1009](https://github.com/cratestack/cratestack/issues/1009). Test: `crates/cratestack-client-flutter/tests/cose_runtime.rs` (the live round trip needs the `cose_roundtrip_server` example; `just cbor-verify-package` builds it).
+
 ### The offline queue
 
 ::: warning
@@ -1958,7 +1960,8 @@ The verifier in those tests is written from the ADR's formulas alone; it is not 
   [cratestack#1151](https://github.com/cratestack/cratestack/issues/1151)) and a TypeScript app
   through [`@cratestack/cbor/cose`](#the-typescript-client) (since 0.19.4,
   [cratestack#1010](https://github.com/cratestack/cratestack/issues/1010)). The Flutter runtime
-  mirror rejects an envelope until P1. TypeScript `stream()` is never sealed, and neither Dart nor
+  mirror seals and opens unary calls *(unreleased on main (after 0.24.0))*, see
+  [the FFI runtime](#the-rust-client); its streams are refused. TypeScript `stream()` is never sealed, and neither Dart nor
   TypeScript verifies a trust chain.
 - **A version 2 server refuses binding version 1** (0.15.0 peers), with no opt-in: upgrade the
   server and its clients together. Any future change to the AAD bumps the version again.
