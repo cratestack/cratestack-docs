@@ -251,6 +251,44 @@ Two shape notes worth pinning down:
 1. **Non-2xx responses surface before the channel opens.** `call_streaming` returns `Err(RpcClientError)` from its `await`, not as the first channel item. The channel exists only after the server has accepted the request and started streaming.
 2. **Per-item errors are terminal.** Each `Err` in the channel is the last item; the pump task exits after sending it. Consumers don't need an inner loop guard — a single `while let Some(item) = rx.recv().await` covers happy path, transport mid-stream failure, and clean end-of-stream.
 
+### Path 1b — Rust REST client via `<procedure>_streamed`
+
+*(unreleased on main, [cratestack#1525](https://github.com/cratestack/cratestack/pull/1525), closes [#999](https://github.com/cratestack/cratestack/issues/999))*
+The generated Rust REST client (`include_client_schema!` on a `transport rest` or implicit-transport schema)
+gains a streamed call beside the buffered method of every list-returning procedure, a `@stream` one or a plain
+`T[]`. For `procedure ticks(count: Int): Item[]` the client has both:
+
+```rust
+// buffered, as before: Result<Vec<Item>, ClientError>
+let all = client.procedures().ticks(&args, &[]).await?;
+
+// streamed: Result<ClientStream<Item>, ClientError>
+let mut items = client.procedures().ticks_streamed(&args, &[]).await?;
+while let Some(item) = items.recv().await {
+    let item = item?; // an Err is terminal: the last item
+    render(item);
+}
+```
+
+- **Name and signature.** `<procedure>_streamed(&self, args, headers)`, where `<procedure>` is the snake-case
+  method name. It calls the runtime's `CratestackClient::post_list_streamed`. `headers` is the same as on the
+  buffered method.
+- **Return type.** `ClientStream<O>`, exported from `cratestack-client-rust`, is an alias for
+  `tokio::sync::mpsc::Receiver<Result<O, ClientError>>`: the REST twin of `RpcStream`, so generated code does not
+  name tokio.
+- **Open errors and item errors.** A call that cannot be made (nothing listening, say) is an `Err` from the
+  `await`, not an empty stream. A failure after the stream has opened is a terminal `Err` item.
+- **A `@stream` procedure** is streamed as `application/cbor-seq` from the server, so the first item arrives
+  while the handler is still running.
+- **A plain `T[]` procedure** is answered with a buffered body. The client reads it in full and replays it item
+  by item through the same receiver: the same API, but no time-to-first-byte gain. Mark the procedure `@stream`
+  to get one.
+- **Computed-bearing items** (see [Computed fields](./computed-fields)) in a plain `T[]` list get the call too.
+- **Not everywhere.** A unary procedure gets no `_streamed` sibling. `client::Procedures` and `FakeProcedures`
+  keep only the plain calls. RPC is unchanged: `call_streaming` already streamed list procedures.
+- **Name collision.** A procedure you name `<x>_streamed` next to `<x>` collides with the method generated for
+  `<x>`, and nothing guards against it. Rename one of them.
+
 ### Path 2 — Flutter via callback + frb `StreamSink`
 
 The reqwest-in-Rust path for Flutter apps. `FlutterRuntime::rpc_call_streamed` takes a callback that returns `bool` (false cancels); the natural wrap with `flutter_rust_bridge` is a `StreamSink<FlutterChunkWire>` so Dart code consumes a regular `Stream`. The full Rust shim lives in [`cratestack-client-flutter/README.md`](https://github.com/cratestack/cratestack/blob/main/crates/cratestack-client-flutter/README.md); the gist:
@@ -377,6 +415,7 @@ A stream link consumes the `AsyncIterable<RpcStreamFrame>` its `next` hands it a
 | Path | Shape on the consumer side | When to pick |
 |---|---|---|
 | Rust `RpcClient::call_streaming` | `Receiver<Result<O, RpcClientError>>` | Rust server-to-server, Rust CLIs, anything where the consumer is Rust. Bounded mpsc gives backpressure for free. |
+| Rust generated REST client `<procedure>_streamed` *(unreleased on main)* | `ClientStream<O>`, i.e. `Receiver<Result<O, ClientError>>` | Rust consumers of a REST-binding schema. Incremental only for a `@stream` procedure; a plain `T[]` is replayed from a buffered body. |
 | Flutter `FlutterRuntime::rpc_call_streamed` + frb `StreamSink` | `Stream<FlutterChunkWire>` in Dart | Flutter apps that are fine with one HTTP stack (reqwest in Rust); items decode Dart-side. |
 | dio + `CborSeqStreamTransformer` + `FlutterCborSeqDecoder` | `Stream<Uint8List>` in Dart | Flutter apps that want native HTTP visibility, dio interceptors, or Flutter DevTools network inspection. HTTP lives in Dart; only frame-boundary detection lives in Rust. |
 | TypeScript `runtime.stream(...)` + `streamLinks` | `AsyncIterable<O>` in TypeScript | Browser and Node consumers of a `transport rpc` schema — the generated web/Node client, no Rust or Dart toolchain involved. |
