@@ -209,6 +209,10 @@ browser upgrade carries no `Authorization`, so without `ConnectInfo` it gets the
 WebSocket router outside the layer, or serve with `into_make_service_with_connect_info`.
 :::
 
+*(unreleased on main, [cratestack#1520](https://github.com/cratestack/cratestack/pull/1520))* The rate limit
+bounds how fast subscriptions open, not how many a principal holds. To cap concurrent HTTP streams per
+principal, see [Capping concurrent HTTP streams per principal](./subscriptions#capping-concurrent-http-streams-per-principal).
+
 ## Stores
 
 The shipped implementation is `InMemoryRateLimitStore` — a `HashMap` of

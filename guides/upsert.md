@@ -160,6 +160,78 @@ UPDATE behavior unchanged.
 
 **Server-only.** `.do_nothing()` exists on `cratestack-sqlx`'s builder; there is no
 `cratestack-rusqlite` (embedded) equivalent — see [Embedded semantics](#embedded-semantics) below.
+To converge without a lock, or without `UPDATE` privilege, see
+[`.insert_if_absent()`](#insert-if-absent-converge-without-a-lock-or-an-update-privilege).
+
+### `.insert_if_absent()`: converge without a lock or an UPDATE privilege
+
+*(unreleased on main, [cratestack#1521](https://github.com/cratestack/cratestack/pull/1521), closes [#1376](https://github.com/cratestack/cratestack/issues/1376))*
+`.do_nothing()` resolves the conflict under `SELECT … FOR UPDATE`, which Postgres grants only to a role with
+`UPDATE` privilege, and it needs a client-supplied id. An append-only store (a nonce store, an idempotency
+ledger, an evidence log) whose role may only `INSERT` and `SELECT` cannot use it.
+`db.<model>().insert_if_absent(input)` takes the same `Create<Model>Input` as `.create(...)` and runs one
+`INSERT … ON CONFLICT (<target>) DO NOTHING RETURNING …`. Only when that returns no row does it run a
+plain `SELECT` of the existing row. There is no `FOR UPDATE`, so `INSERT` and `SELECT` privileges are enough.
+
+```rust
+use cratestack::{ConflictTarget, InsertIfAbsentOutcome};
+
+let outcome = cool
+    .nonce()
+    .insert_if_absent(CreateNonceInput { token, note })
+    // A server-generated id: target another unique column. Default: the primary key.
+    .on_conflict(ConflictTarget::columns(&["token"]))
+    .run(&ctx)
+    .await?;
+
+match outcome {
+    InsertIfAbsentOutcome::Inserted(row) => { /* first sight of this token */ }
+    InsertIfAbsentOutcome::Existing(Some(row)) => { /* already there, untouched */ }
+    InsertIfAbsentOutcome::Existing(None) => { /* there, but no row could be handed back */ }
+}
+```
+
+**Builder.** `.on_conflict(ConflictTarget)` (the primary key by default), `.without_read_back()`,
+`.preview_sql()` (an approximate preview of the `INSERT`; `run` validates the target), `.run(&ctx)` and
+`.run_in_tx(&mut tx, &ctx)`. The `.bind(ctx)` delegate has the same builder with `.run()` and
+`.run_in_tx(&mut tx)`. On the embedded `cratestack-rusqlite` delegate it is `.run()` and
+`.run_in_tx(&conn)`.
+
+**Outcome.** `InsertIfAbsentOutcome<M>::{Inserted(M), Existing(Option<M>)}`, with `.was_inserted()`,
+`.inserted() -> Option<M>` and `.into_record() -> Option<M>`. `Existing(None)` means no row was handed back:
+`.without_read_back()` was set, the read policy hides the row from the caller, the row is soft-deleted, or
+it was deleted between the insert and the read-back.
+
+**Policy, events, audit.**
+
+- The **create** policy gates every call, as for `.create(...)`.
+- A `Created` event and an audit entry are written on `Inserted` only. `Existing` writes neither.
+- The read-back uses the model's detail **read** policy and soft-delete column, like `find_unique`, not the
+  update policy (nothing is updated). A row the caller cannot read is `Existing(None)`, the same as a
+  missing one.
+- The read-back looks the row up by the conflict-target columns, so the input must set them; if it does not,
+  the call fails with a validation error naming the column. Pass `.without_read_back()` when a database
+  default fills the key.
+- The embedded delegate has no policies, audit or outbox.
+
+**Races.** Of two concurrent calls on one key, one is `Inserted` and the other `Existing`, and neither
+errors: Postgres makes the second `INSERT` wait for the first transaction, then skip. The read-back is a
+separate statement, so it is a snapshot, not a lock. It can see a row committed after the insert attempt,
+and the row can change right after. When the answer must hold until commit, use `.do_nothing()`.
+
+| | `.upsert(..).do_nothing()` | `.insert_if_absent(..)` |
+| --- | --- | --- |
+| Conflict probe | `SELECT … FOR UPDATE` | none; `INSERT … DO NOTHING RETURNING`, then a plain `SELECT` only on conflict |
+| Privileges | `INSERT`, `SELECT` and `UPDATE` | `INSERT` and `SELECT` |
+| Id | client-supplied (`.upsert` eligibility) | any, with `.on_conflict(ConflictTarget::columns(..))` for a server-generated id |
+| Existing row | locked; update policy evaluated | not locked; read policy applied; may be `None` |
+| Result | `UpsertOutcome::{Inserted(M), Existing(M)}` | `InsertIfAbsentOutcome::{Inserted(M), Existing(Option<M>)}` |
+| Embedded (`rusqlite`) | none | yes |
+
+Pick `.insert_if_absent(..)` for a least-privilege, append-only role or a server-generated id. Pick
+`.do_nothing()` when the existing row must be locked and stay true until commit.
+
+This is a server-side Rust API only. There is no REST route, RPC procedure or generated client for it.
 
 ## Server semantics
 
