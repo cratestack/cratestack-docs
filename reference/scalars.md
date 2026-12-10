@@ -19,7 +19,7 @@ representation.
 | `BigInt` *(since 0.15.4)* | `cratestack::BigInt` (wraps `i64`) | `BIGINT` | A decimal **string** on the wire. See [`BigInt`](#bigint). |
 | `Float`    | `f64`                            | `DOUBLE PRECISION`| Avoid for money — use `Decimal`.                       |
 | `Boolean`  | `bool`                           | `BOOLEAN`         |                                                        |
-| `DateTime` | `cratestack::DateTime` (wraps `jiff::Timestamp`) | `TIMESTAMPTZ` | RFC 3339 text on the wire. Was `chrono::DateTime<chrono::Utc>` before the next release. See [`DateTime`](#datetime). |
+| `DateTime` | `cratestack::DateTime` (a UTC `jiff::civil::DateTime`) | `TIMESTAMPTZ` | RFC 3339 text on the wire. Was `chrono::DateTime<chrono::Utc>` before 0.22.0. See [`DateTime`](#datetime). |
 | `Decimal`  | `cratestack::Decimal`            | `NUMERIC`         | See backend selection below.                           |
 | `Json`     | `cratestack::Json<cratestack::Value>` | `JSONB`      |                                                        |
 | `Bytes`    | `Vec<u8>`                        | `BYTEA`           | CBOR: a byte string; JSON: an array of integers. `Geography` and `Geometry` (EWKB) are the same *(since 0.21.0, unreleased, [cratestack#1425](https://github.com/cratestack/cratestack/issues/1425))*. Before 0.21.0 CBOR wrote an array of integers too, and servers accept either form on requests. See [Bytes on the wire](#bytes-on-the-wire). |
@@ -82,9 +82,9 @@ read either one.
 
 ## DateTime
 
-*Next release, [cratestack#1473](https://github.com/cratestack/cratestack/pull/1473).*
+*(since 0.22.0, [cratestack#1473](https://github.com/cratestack/cratestack/pull/1473))*
 A `DateTime` field is `cratestack::DateTime`: one instant in UTC, a
-`Copy` newtype over `jiff::Timestamp`. It replaced
+`Copy` newtype over a `jiff::civil::DateTime` read as UTC. It replaced
 `chrono::DateTime<chrono::Utc>` because RUSTSEC-2026-0543 marks `chrono`
 unmaintained. Years -9999 to 9999.
 
