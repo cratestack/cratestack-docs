@@ -1,6 +1,6 @@
 ---
 title: Transaction Isolation
-description: Explicit isolation levels and retry-on-serialization-failure semantics through `run_in_isolated_tx`, the `@isolation` procedure attribute (enforced since 0.14.1; ignored through 0.14.0), and, unreleased on main, advisory locks, row-locking reads (`.lock(Lock::..)`), `claim()` and the database clock (`tx.now()`).
+description: Explicit isolation levels and retry-on-serialization-failure semantics through `run_in_isolated_tx`, the `@isolation` procedure attribute (enforced since 0.14.1; ignored through 0.14.0), and, unreleased on main, advisory locks, row-locking reads (`.lock(Lock::..)`), `claim()`, the database clock (`tx.now()`), `db.transaction_with(TxOptions)`, `tx.savepoint(..)`, `db.transaction_with_retry(..)` and `tx.set_local(..)`.
 ---
 
 # Transaction Isolation
@@ -484,7 +484,8 @@ Lock ordering is yours to get right:
   and then waits on an advisory key can deadlock with one that does the reverse. Pick one
   order (advisory first) and keep to it, triggers included.
 - Prefer `try_advisory_xact_lock` when "someone else is already doing this" is an acceptable
-  answer: it cannot deadlock. Bound a blocking wait with `SET LOCAL lock_timeout`.
+  answer: it cannot deadlock. Bound a blocking wait with `TxOptions::lock_timeout` (see
+  [Transaction options](#transaction-options)) or `SET LOCAL lock_timeout`.
 - The key space is one flat, database-wide namespace shared with every other user of
   advisory locks, your triggers and other libraries included. Derive keys with
   `advisory_key` from a namespaced string rather than hand-picking small integers.
@@ -638,6 +639,174 @@ function default instead (`@default(clock_timestamp())`, with `functions = ["clo
 `datasource db` block).
 Using the clock as a value inside `SET` or `WHERE` is not part of this change. No schema, REST,
 RPC or client surface.
+
+## Transaction options
+
+*(unreleased on main, [cratestack#1534](https://github.com/cratestack/cratestack/pull/1534), refs [#1444](https://github.com/cratestack/cratestack/issues/1444); Postgres only, server-side Rust)*
+`db.transaction(..)` takes no options and `run_in_isolated_tx` needs a pool and a raw
+`sqlx::Transaction`. `db.transaction_with(options, async |tx| ..)` begins the same kind of
+transaction with a level, a mode and timeouts set before the body's first statement. It is
+generated on `Cratestack` and on the `@isolation` handle, and lives on the runtime in
+`cratestack-sqlx` (re-exported by `cratestack-pg`). `TxOptions`, `Isolation` (an alias of the
+`TransactionIsolation` enum above) and `RetryPolicy` are exported from `cratestack`.
+
+```rust
+use std::time::Duration;
+use cratestack::{Isolation, TxOptions};
+
+let options = TxOptions::new()
+    .isolation(Isolation::RepeatableRead)
+    .read_only()
+    .lock_timeout(Duration::from_millis(250))
+    .statement_timeout(Duration::from_secs(5));
+
+let total = db
+    .transaction_with(options, async |tx| {
+        // every read here sees one snapshot; a write fails with SQLSTATE 25006
+        Ok::<_, CratestackError>(42)
+    })
+    .await?;
+```
+
+| `TxOptions` method | Effect |
+| --- | --- |
+| `TxOptions::new()` | a plain transaction at the server's default level |
+| `.isolation(level)` | `SET TRANSACTION ISOLATION LEVEL ..` right after `BEGIN` |
+| `.read_only()` | `READ ONLY`; any write in the body fails with SQLSTATE `25006` |
+| `.lock_timeout(Duration)` | a statement that waits longer for a lock fails with `55P03` |
+| `.statement_timeout(Duration)` | a statement that runs longer fails with `57014` |
+| `.expect_isolation(level)` | fail before the body runs unless the transaction is at `level` |
+
+- The level and mode are one `SET TRANSACTION`. The two timeouts are
+  `set_config(.., true)` (`SET LOCAL`), so `COMMIT` or `ROLLBACK` resets them and a pooled
+  connection never carries them. A timeout rounds up to whole milliseconds, `Duration::ZERO`
+  means no limit, and more than `i32::MAX` milliseconds is a `Validation` error. Setting
+  `.isolation(a)` and `.expect_isolation(b)` with `a != b` is a `Validation` error too.
+- **Asserting the level.** `.expect_isolation(level)` is for a level you did not set here but
+  must not be silently different: a server `default_transaction_isolation`, or a procedure's
+  transaction. The same checks are on the handle: `tx.isolation_level().await?` returns the
+  `Isolation` the transaction runs at, and `tx.assert_isolation(level).await?` fails unless
+  it matches. A mismatch is `CratestackError::Internal` (a 500: wiring, not user input) whose
+  text names the actual and the expected level. There is no dedicated error variant yet.
+- **Inside an `@isolation` procedure**, `transaction_with` is a savepoint of the procedure's
+  transaction, whose level, mode and timeouts were fixed at `BEGIN`. Only
+  `.expect_isolation(..)` is accepted there and checks the procedure's level; any other option
+  is an `Internal` error, not a silent no-op.
+- **SQLite.** Nothing is added to `cratestack-rusqlite`: SQLite has no isolation levels,
+  statement timeout or read-only transaction option, and the embedded runtime has no
+  `db.transaction(..)` combinator. `with_connection` hands out the `rusqlite::Connection`,
+  which already has `transaction()` and `savepoint()`.
+
+## Savepoints
+
+*(unreleased on main, [cratestack#1534](https://github.com/cratestack/cratestack/pull/1534); Postgres only)*
+A unit of work inside a transaction that can fail without failing the transaction. On `Ok` the
+savepoint is released and its work stays in the transaction. On `Err` the transaction rolls
+back to the savepoint, the error is returned, and the outer transaction stays usable.
+
+```rust
+db.transaction(async |tx| {
+    tx.set_local("a24.status_role", "operator").await?;
+    // a refused unit does not undo the caller's other work
+    let outcome = tx
+        .savepoint(async |sp| {
+            // writes through `sp`, which is the same `Tx`
+            Ok::<_, CratestackError>(())
+        })
+        .await;
+    if let Err(CratestackError::Conflict(_)) = outcome {
+        // fall back to something else; the transaction is still alive
+    }
+    Ok::<_, CratestackError>(())
+})
+.await?;
+```
+
+- The body is an `AsyncFnOnce(&mut Tx)` and gets the same `Tx`, so savepoints nest.
+- If the body swallows a failed statement and returns `Ok`, the transaction is already aborted
+  and the `RELEASE` fails with `25P02`. That error is returned, so a half-failed unit is never
+  reported as done.
+- Dropping the future mid-body leaves the savepoint open. Drop the transaction (roll it back)
+  rather than carrying on with it.
+
+## Retrying a whole transaction
+
+*(unreleased on main, [cratestack#1534](https://github.com/cratestack/cratestack/pull/1534); Postgres only)*
+`db.transaction_with_retry(options, policy, async |tx| ..)` is `transaction_with` run again
+from scratch while the failure matches the policy and attempts remain. A failure at `COMMIT`
+(Postgres can raise `40001` there) is retried too, and the last error is returned as is.
+
+```rust
+use cratestack::{Isolation, RetryPolicy, TxOptions};
+
+db.transaction_with_retry(
+    TxOptions::new().isolation(Isolation::Serializable),
+    RetryPolicy::serialization_failures(4),
+    async |tx| {
+        // read, decide, write
+        Ok::<_, CratestackError>(())
+    },
+)
+.await?;
+```
+
+| `RetryPolicy` constructor | Retries on |
+| --- | --- |
+| `RetryPolicy::serialization_failures(n)` | `40001` and `40P01`, up to `n` attempts |
+| `RetryPolicy::on(n, ["55P03", ..])` | the SQLSTATEs you name, up to `n` attempts |
+| `RetryPolicy::none()` | nothing: one attempt |
+
+- `max_attempts` is clamped to `1..=10` (`MAX_ATTEMPTS_CEILING`). The pause before the next
+  attempt is `backoff * attempt`; the default `backoff` is 10 ms, set it with
+  `.backoff(Duration)`. It is linear, with no jitter.
+- The SQLSTATE is read from the typed database error, never from its text. The untyped
+  `CratestackError::Database(String)` is matched only for the two classic codes `40001` and
+  `40P01`, as [`@isolation`](#procedure-level-isolation) does.
+- **The body runs once per attempt.** It is an `AsyncFn`, so it can be called again and cannot
+  consume what it captures. Do not do anything a rollback cannot undo inside it, such as an
+  object-store upload, an HTTP call or a message send: do it before the call, or after it
+  returns `Ok`. Staging the effect in the database (an outbox row) is safe. There is no hook yet
+  to register an effect to run once after the commit.
+- Inside an `@isolation` procedure, a policy with more than one attempt is an `Internal`
+  error: the procedure has its own retry loop around the whole procedure.
+
+## Transaction-local settings
+
+*(unreleased on main, [cratestack#1533](https://github.com/cratestack/cratestack/pull/1533), refs [#1451](https://github.com/cratestack/cratestack/issues/1451); Postgres only)*
+A trigger or SQL function that reads `current_setting('a24.status_role', true)` needs a value
+set on the same transaction. `PgPoolConfig::session_setting` is per pool connection, so it
+cannot feed one. `tx.set_local(name, value)` runs `SELECT set_config($1, $2, true)` on the
+transaction's own connection: later statements and triggers of the transaction see it, and
+Postgres discards it at `COMMIT` or `ROLLBACK`.
+
+```rust
+db.transaction(async |tx| {
+    tx.set_local("a24.status_role", "settlement").await?;
+    tx.set_local("lock_timeout", "2s").await?; // built-in settings work too
+    // a trigger on a write below reads current_setting('a24.status_role', true)
+    Ok::<_, CratestackError>(())
+})
+.await?;
+```
+
+- The value is any `impl AsRef<str>`; settings are text. Name and value are both bound
+  parameters, never interpolated.
+- The name is validated before any round trip: `identifier` or dot-separated
+  `prefix.identifier` parts, ASCII letters, digits and `_`, no part starting with a digit, at
+  most 128 characters. Anything else, a quoted or non-ASCII name included, is
+  `CratestackError::BadRequest`. This is stricter than Postgres on purpose.
+- A bad value for a built-in setting is Postgres' own database error.
+- After the transaction that set it has ended on the same connection, a custom setting can read
+  back as `''` rather than NULL. Read it with `current_setting(name, true)` and treat `''` as
+  unset.
+- Inside an [`@isolation` procedure](#procedure-level-isolation), `db.transaction` is a
+  savepoint: a setting made in a rolled-back savepoint is reverted, and otherwise lasts until
+  the outer transaction ends.
+- Not here: the schema-declared, typed call of a named SQL function (`tx.call_fn(..)`, scalar
+  or table-returning), which #1451 keeps open pending a schema syntax decision, and any SQLite
+  form (no `set_config`).
+
+All four are server-side Rust APIs. There is no schema, REST, RPC or generated-client surface.
 
 ## What this is not
 

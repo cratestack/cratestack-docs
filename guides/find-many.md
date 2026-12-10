@@ -1,6 +1,6 @@
 ---
 title: Search with Filters — FindMany<Model>
-description: FindMany<Model> — a typed, per-model search-with-filters procedure argument, generated from the same field accessors the REST list route already uses.
+description: FindMany<Model> — a typed, per-model search-with-filters procedure argument, generated from the same field accessors the REST list route already uses. Also, unreleased on main, the Rust builders for grouped aggregates, latest-per-parent / `DISTINCT ON` / tuple-keyset reads, null-safe equality and `update_many` / `delete_many` set expressions and bounded batches.
 ---
 
 # Search with Filters — `FindMany<Model>`
@@ -296,6 +296,139 @@ running it. Without `.bind(ctx)`, the same builder takes the context at the end:
   [`query` block](./declarative-query).
 - No REST route, RPC procedure, generated client or SQLite (`cratestack-rusqlite`) equivalent
   yet: the rest of #1446 is open.
+
+## Latest row per parent, `DISTINCT ON` and tuple keysets
+
+*(unreleased on main, [cratestack#1537](https://github.com/cratestack/cratestack/pull/1537), first slice of [#1447](https://github.com/cratestack/cratestack/issues/1447); Postgres only, server-side Rust)*
+"The latest transition per subject" and a keyset page over a composite key used to need raw SQL,
+which skips `@@allow(read)`. These shapes are chained on `db.<model>().find_many()` (and on
+`.bind(ctx).find_many()`). They apply the read policy and the soft-delete scope, and
+`.run_in_tx(&mut tx)` runs them on the caller's transaction and snapshot. The first call of
+`latest_per`, `distinct_on` or `after_tuple` switches the builder to a `ShapedFindMany`
+(`ScopedShapedFindMany` after `.bind(ctx)`); `.shaped()` makes that switch explicitly.
+
+```rust
+use cratestack_schema::shape_transition as t;
+
+// The newest row per subject, among the rows the caller may read.
+let latest = db
+    .shape_transition()
+    .bind(ctx)
+    .find_many()
+    .latest_per(t::subjectId(), t::seq())
+    .run_in_tx(&mut tx)
+    .await?;
+
+// Subjects whose latest transition is still pending.
+let pending = db
+    .shape_transition()
+    .bind(ctx)
+    .find_many()
+    .latest_per(t::subjectId(), t::seq())
+    .where_latest(t::status().eq("pending").into())
+    .run_in_tx(&mut tx)
+    .await?;
+```
+
+| Method | Meaning |
+| --- | --- |
+| `.latest_per(parent_col, by_col)` | the newest row per `parent_col`: the largest `by_col`, ties broken by the primary key, descending |
+| `.distinct_on([cols])` | Postgres `DISTINCT ON (cols)`: one row per distinct tuple of `cols`, the first by `.order_by(..)`; rows come back ordered by `cols` |
+| `.where_latest(filter)` | a `FilterExpr` over the **picked** rows (needs `latest_per` or `distinct_on` first), by wrapping the select in a subquery aliased as the table |
+| `.after_tuple([cols], [values], direction)` | one row-value bound `(a, b) > ($1, $2)` for `SortDirection::Asc`, `<` for `Desc` |
+
+- **Policy first.** The read policy and the soft-delete scope sit in the `WHERE`, which Postgres
+  evaluates before `DISTINCT ON`, so the winner is the newest row the caller may read. A hidden
+  or soft-deleted newer row never shadows it.
+- **`where_` and `where_latest` are different.** A plain `.where_(..)` decides which rows
+  compete; `.where_latest(..)` filters the winners afterwards.
+- **`.after_tuple(..)`** takes column names (`t::stamp().column_name()`) and `SqlValue`s
+  (`value.into_sql_value()`). Without an `.order_by(..)` the rows are ordered by the columns in
+  `direction`. It walks a composite index; page by passing the last row's values back in. The
+  number of values must equal the number of columns, and a value cannot be `NULL`: both are
+  `Validation` errors, because a row comparison treats `NULL` as unknown.
+- `.order_by(..)`, `.limit(n)` and `.offset(n)` are on the shaped builder, as are `.where_(..)`
+  and `.where_expr(..)`. `.preview_scoped_sql()` returns the statement without running it.
+- **No row locks.** A `.for_update()` / `.lock(..)` set before the switch is refused when the
+  read is built or run (`BadRequest`).
+- **Already available, not new.** The anti-join is `FilterExpr::relation_none(..)` (`NOT EXISTS`,
+  with the related model's read scope) and `= ANY(array)` is `FieldRef::in_(..)`.
+- **Not implemented yet:** the parent-joined form (`deposit.find_many().latest_child(..)`
+  returning parents), `COLLATE "C"` ordering, REST, RPC and generated-client exposure, and the
+  embedded SQLite backend (no `DISTINCT ON`). The rest of #1447 is open.
+
+## Null-safe equality
+
+*(unreleased on main, [cratestack#1535](https://github.com/cratestack/cratestack/pull/1535), refs [#1450](https://github.com/cratestack/cratestack/issues/1450); Postgres and SQLite)*
+`col = NULL` is never true, so `field.eq(NULL)` matches nothing. `field.is_not_distinct_from(value)`
+renders `col IS NOT DISTINCT FROM $n` (SQLite: `col IS ?`), so a null value matches a null column.
+It is a new `FilterOp::IsNotDistinctFrom`, also evaluated by the in-memory filter. A typed null
+is `SqlValue::NullString`, `SqlValue::NullInt` and so on; `IntoSqlValue` is implemented for
+`SqlValue` so it can be the filter value.
+
+```rust
+use cratestack::SqlValue;
+
+// matches the rows whose `note` is NULL; `item::note().eq(SqlValue::NullString)` matches none
+let filter = item::note().is_not_distinct_from(SqlValue::NullString);
+```
+
+For a whole-row match, `FilterExpr::row_not_distinct_from(values)` takes an iterator of
+`SqlColumnValue { column, value }` (an input's `sql_values()` fits) and ANDs one
+`IS NOT DISTINCT FROM` per column; the bulk writes below expose it as
+`.where_row_not_distinct_from(values)`. `.where_expr(FilterExpr::row_not_distinct_from(..))`
+also works on `find_many`. It is not on `find_unique` yet.
+
+## Bulk writes: set expressions and bounded batches
+
+*(unreleased on main, [cratestack#1535](https://github.com/cratestack/cratestack/pull/1535), refs [#1450](https://github.com/cratestack/cratestack/issues/1450); Postgres, server-side Rust)*
+`update_many()` and `delete_many()` keep the write policy, the soft-delete scope, `@version`,
+`@@audit` and `@@emit` they already apply. Three things are new, on the `cratestack-sqlx`
+builders that `cratestack-pg` re-exports:
+
+```rust
+use cratestack::ValueExpr;
+
+// attempts = attempts + 1, score = greatest(score, 15), for ids 1..3
+let summary = db
+    .item()
+    .update_many()
+    .where_(item::id().in_([1_i64, 2, 3]))
+    .set_expr(item::attempts(), item::attempts() + 1)
+    .set_expr(
+        item::score(),
+        ValueExpr::greatest([ValueExpr::column(item::score()), ValueExpr::bind(15_i64)]),
+    )
+    .run(&ctx)
+    .await?; // BatchSummary { total, ok, .. }
+
+// delete the 500 oldest rows
+db.item()
+    .delete_many()
+    .where_(item::score().gt(0_i64))
+    .order_by(item::id().asc())
+    .limit(500)
+    .run(&ctx)
+    .await?;
+```
+
+- **`.set_expr(column, expr)`** sets a column from an expression over the row's own columns.
+  Repeat it for more columns, or combine it with `.set(input)` for plain values. `expr` is a
+  `ValueExpr`: `item::attempts() + 1`, `item::attempts() - n`, `ValueExpr::greatest([..])`,
+  `::least([..])`, `::coalesce([..])` and `::array_append(array, element)`; `ValueExpr::column(field)`
+  and `ValueExpr::bind(value)` are the leaves. Every literal is a bind. The right-hand side
+  reads the pre-update row, a column set twice is refused, and `@version` still bumps.
+  `array_append` binds a scalar element only (array binds are not supported yet).
+- **`.order_by(..)` and `.limit(n)`** bound the batch on both builders, rendered as
+  `WHERE pk IN (SELECT pk FROM t WHERE <filters> AND <policy> ORDER BY .. LIMIT n)`. An ordering
+  without a limit, or `n < 1`, is a `Validation` error; a filter is still required. Add a unique
+  tiebreaker (the primary key) for a total order. The subselect takes **no row locks**, so two
+  concurrent bounded writers can pick the same rows: use [`claim()`](./transaction-isolation#claiming-a-batch-claim)
+  when workers must not overlap.
+- **`.where_row_not_distinct_from(values)`** is the null-safe whole-row filter above.
+- Not implemented yet: `set_expr`, `.order_by` and `.limit` on the SQLite delegates (only the
+  null-safe filter op is there), `col = ANY($1)` with array binds, and a REST, RPC or
+  generated-client form. These are Rust builders with no generated surface.
 
 ## Generated clients
 
