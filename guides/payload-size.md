@@ -384,6 +384,42 @@ a procedure can serve the new shape beside the old one under
 not versioned, so an enum those apps read through a model can only become ordinal once they have
 updated.
 
+### Open enums: a new variant without breaking installed Rust clients
+
+*(Unreleased on main, after 0.24.0, [cratestack#1573](https://github.com/cratestack/cratestack/pull/1573).)*
+
+A closed enum refuses a number it was not generated with, so a server that adds a variant fails every reply
+that carries it for a client built before. `@@open` inside an ordinal enum opts out:
+
+```cstack
+enum PaymentStatus {
+  Pending = 1
+  Approved = 2
+  Rejected = 3
+  Refunded = 5
+
+  @@reserved(4)
+  @@open
+}
+```
+
+- **It needs ordinals.** The raw value is the ordinal, so a string enum with `@@open` is a schema error.
+- **Generated Rust client (`include_client_schema!`):** the enum gains `Unrecognized(i64)`, holding the raw
+  ordinal. Decoding an ordinal the client was not generated with (any integer: unknown, reserved or out of
+  range) yields it, on JSON and CBOR, so one new value no longer fails a reply or a whole page. An unknown
+  variant *name* is still refused, and so is an integer above `i64::MAX`.
+- **Encoding `Unrecognized` is an error,** so the client never sends it back. A filter built from it sends the
+  name `Unrecognized`, which the server rejects.
+- **`ordinal()` returns `Option<i16>`** on an open enum (`None` for `Unrecognized`), and `unrecognized()`
+  returns the raw value (`Some(9)` for an unknown `9`).
+- **Server and embedded types are unchanged.** They are generated with every value, so `@@open` adds no variant
+  there and a request with an unknown value is still refused.
+- **TypeScript and Dart clients** accept the attribute and ignore it: they still refuse an unknown value.
+  Teaching them is a follow-up.
+- **Digests and the client contract:** `@@open` enters the schema digest only when present, so existing
+  digests are unchanged. It is decode policy, not wire shape, so the client contract and its compatibility
+  verdicts ignore it.
+
 ### Limits
 
 - Sorting by an ordinal enum (`?sort=status`) orders by number.
