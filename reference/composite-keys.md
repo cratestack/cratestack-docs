@@ -118,13 +118,58 @@ key, and `find_many` orders by every key column as the tie-break. Policies,
 the `@version` probe and the audit before-image are keyed on every key
 column.
 
+### Typed embedded (SQLite) builders *(unreleased on main, after 0.24.0, [cratestack#1571](https://github.com/cratestack/cratestack/pull/1571), refs [#1449](https://github.com/cratestack/cratestack/issues/1449))*
+
+`include_embedded_schema!` accepts `@@id([...])` too. The key type is the
+same generated `<Model>Key` (named fields in declaration order, `new(..)`,
+`From<(A, B)>`), and the embedded runtime's bound for it is the new
+`SqliteKey` trait in `cratestack-rusqlite`. A blanket impl covers every
+single-column key, so a model with a plain `@id` is unchanged.
+
+From `crates/cratestack-sqlite/tests/fixtures/composite_key.cstack`:
+
+```cstack
+datasource db {
+  provider = "sqlite"
+  url = env("DATABASE_URL")
+}
+
+model JobTransition {
+  jobId Int
+  seq Int
+  state String
+  note String?
+
+  @@id([jobId, seq])
+}
+```
+
+Condensed from `crates/cratestack-sqlite/tests/composite_key.rs`:
+
+```rust
+use cratestack_rusqlite::ModelDelegate;
+use cratestack_schema::models::{JobTransition, JobTransitionKey};
+
+let db = ModelDelegate::<JobTransition, JobTransitionKey>::new(&runtime, &JOB_TRANSITION_MODEL);
+
+let found = db.find_unique(JobTransitionKey::new(1, 2)).run()?;
+let by_tuple = db.find_unique((2, 1).into()).run()?;
+```
+
+`find_unique` (and the projected `find_unique`), `create`, `update`,
+`delete` and `upsert` take the key, and each one matches **every** key
+column, so a shared key part never aliases another row. `upsert`'s conflict
+target is all the key columns. The generated DDL declares a table-level
+`PRIMARY KEY (job_id, seq)`. The embedded layer enforces no policies, so the only refusals
+are the table's own: the primary key and a key that matches no row.
+
 ### What is still not supported
 
 - **No wire surface.** A composite model gets no REST routes, no RPC
   operations, no `OPS` / `ROUTE_TRANSPORTS` entry and no generated client
   method, in any of the three client generators.
-- **Only `db = Postgres`.** `include_server_schema!(…, db = None)`,
-  `include_embedded_schema!` (SQLite), `include_client_schema!` and the CLI
+- **Only `db = Postgres` and the embedded runtime.**
+  `include_server_schema!(…, db = None)`, `include_client_schema!` and the CLI
   generators (`generate-typescript`, `generate-dart`, …) still reject
   `@@id([...])` with a compile or generator error that points at
   [issue #1449](https://github.com/cratestack/cratestack/issues/1449).

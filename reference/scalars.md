@@ -26,7 +26,46 @@ representation.
 | `Uuid`     | `cratestack::uuid::Uuid`         | `UUID`            | CBOR: 16-byte string; JSON: text. Servers accept either form on CBOR requests *(since 0.19.6, [cratestack#1359](https://github.com/cratestack/cratestack/issues/1359))*; generated TypeScript and Dart clients revive the bytes into a `string` / `String`. |
 
 Type modifiers `?` (optional) and `[]` (list) apply on top of any scalar
-where the underlying SQL type supports it.
+where the underlying SQL type supports it. A list field is covered under
+[List fields](#list-fields-postgres-arrays) below.
+
+## List fields (Postgres arrays)
+
+*(unreleased on main, after 0.24.0, [cratestack#1569](https://github.com/cratestack/cratestack/pull/1569), refs [#1448](https://github.com/cratestack/cratestack/issues/1448) and [#1450](https://github.com/cratestack/cratestack/issues/1450))*
+A list-valued scalar field is a `NOT NULL` Postgres array column. Before this
+change it was refused at schema validation.
+
+```cstack
+model ArRow {
+  id Int @id
+  tags String[]
+  counts Int[]
+  refs Uuid[]
+}
+```
+
+- **Element types:** `String`, `Cuid`, `Int`, `BigInt`, `Float`, `Boolean`,
+  `Uuid` and `DateTime`. The column is `text[]`, `bigint[]`, `uuid[]`, and so
+  on.
+- **`NOT NULL`, empty is `'{}'`.** A list field is never `NULL`, so a model
+  has no difference between a null list and an empty one. An empty list is
+  stored as `'{}'`.
+- **Create and update inputs carry the list.** A list given on an update
+  replaces the column. The Rust, TypeScript and Dart models and inputs carry
+  it as a list. In Rust, `Vec<T>` is `IntoSqlValue` for each element type
+  (the bind is the new `SqlValue::Array(SqlArray)`).
+- **Filters:** `any_of` and `has`, see
+  [List and `any_of` filters](../guides/find-many#list-fields-any-of-and-has).
+- **Migrations:** the DDL is `{base}[] NOT NULL`. Postgres introspection
+  (`migrate baseline`) reads a `NOT NULL` array column back as the list. A
+  nullable array, and `int4[]`, are reported as unmapped, not guessed.
+
+Refused at schema validation, with a message naming the model, field and type:
+
+- enum arrays, `Decimal[]`, `Bytes[]` and `Json[]`;
+- every list field on a `sqlite` datasource (SQLite has no array type, and no
+  JSON-text fallback was chosen), so `include_embedded_schema!` cannot use
+  one.
 
 ## Extension scalars
 

@@ -181,6 +181,53 @@ names. The framework CHANGELOG entry lists `grep` commands for finding candidate
 upgrading; a misspelled name or one hiding an invisible character does not match them, so only
 `cratestack check` finds those.
 
+## Policy string literals
+
+*(unreleased on main, after 0.24.0, **breaking**, [cratestack#1572](https://github.com/cratestack/cratestack/pull/1572), refs [#1392](https://github.com/cratestack/cratestack/issues/1392))*
+A `"..."` or `'...'` literal in an `@allow` / `@deny` expression is read by one reader in
+`cratestack-policy`. The `&&` / `||` splitter, the comparison split, the `in [...]` bracket find and
+the element split all read a literal whole, and `cratestack contract ops` uses the same code, so it
+reads what the macros read. A comma, a bracket, a lone `=`, `&` or `|` inside a literal is a value.
+
+A literal that holds any of the following is a **compile error** that names the term and the
+offending text:
+
+* `&&`, `||`, `==` or `!=`
+* `(` or `)`
+* a backslash (`\`)
+* a quote of the other kind (`"it's"`, `'say "hi"'`)
+
+A literal that is never closed is refused too. Reword the literal, or compare against an enum value
+or a field instead.
+
+```cstack
+@@allow("read", label == "(x" || published)   // refused: "(" inside a literal
+@@allow("read", label == "a && b")            // refused: "&&" inside a literal
+@@allow("read", label == "it's")              // refused: the other kind of quote
+@@allow("read", label in ["a,b", "c"])        // fine: a comma is a value
+```
+
+Why it is an error, not a reinterpretation: the old scanners disagreed about these spellings. A
+parenthesis inside a literal held a term together, so `label == "(x" || published || label == ")"`
+was one comparison and not the three-way OR it looks like; a backslash was never unescaped (the way
+`@regex` unescapes); and an operator inside a literal split the term and blamed a fragment. Reading
+them the new way would silently widen or narrow access on upgrade, so they are refused (fail
+closed). A schema that still compiles means what it meant before. One non-widening extension: a
+bracket inside a literal (`label == "x in [y]"`) no longer turns a comparison into a membership
+test; that spelling was a compile error before.
+
+### Upgrading
+
+Build every crate that expands a schema with a server-side macro: a refused literal is a compile
+error there, and nothing about it changes silently. `cratestack check` does not run the policy
+reader, so it still reports such a schema OK; to find these rules without building, run
+`cratestack contract ops --json` and look for the rule under `unanalysed`. No `.cstack` file in the framework repository other than the `contract ops`
+agreement fixture used a refused spelling; the three fixture models that did were removed.
+
+Unescaping literals the way `@regex` does, and sharing the reader with `@regex` and `@default`, is
+not done: it would change what the refused spellings mean, so it is a separate, later breaking
+release ([cratestack#1392](https://github.com/cratestack/cratestack/issues/1392), step 2).
+
 ## Authentication requirements (`@authn`)
 
 *(Since 0.17.1, [cratestack#1244](https://github.com/cratestack/cratestack/issues/1244);

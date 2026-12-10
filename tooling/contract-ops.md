@@ -95,9 +95,11 @@ always false, or when there is no `@allow` at all. It is never `true` for an op 
 `contract ops` reads every policy exactly as the generated server does: the analysis and the macros read a term
 with the same code, in the same order, quirks included. In particular set membership is read before comparison, so
 `label in ["== auth().id", "public"]` is a set-membership test (maybe true), not a comparison with `auth()`. How
-a string literal holding quotes, backslashes, `&&`, `||`, `==`, `!=` or parentheses is read is whatever the
-generated server does, unchanged. The edge cases are tracked in
-[cratestack#1392](https://github.com/cratestack/cratestack/issues/1392); avoid writing policies that depend on them.
+a string literal is read is the one [policy string literal rule](../reference/auth-support-matrix#policy-string-literals):
+*(unreleased on main, after 0.24.0, [cratestack#1572](https://github.com/cratestack/cratestack/pull/1572))* a
+literal holding `&&`, `||`, `==`, `!=`, `(`, `)`, a backslash or the other kind of quote is a compile error in the
+macros, so `contract ops` marks such a rule `unanalysed`. Unescaping is still open in
+[cratestack#1392](https://github.com/cratestack/cratestack/issues/1392).
 
 For a schema that compiles, the verdict is the server's behaviour. For a schema the macros refuse (a policy that
 names an unknown field, for instance) no server exists, so the verdict is not meaningful: `contract ops` parses
