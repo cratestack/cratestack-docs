@@ -126,6 +126,9 @@ Notes:
 - `Json`, `Bytes`, enum, and custom `type` fields aren't filterable at
   all — `<Model>Where` simply has no field for them, matching the
   untyped REST `?where=` route's own coverage.
+- A list field (`String[]`, `Int[]`, ...) is left out of the typed `where`
+  in Rust, TypeScript and Dart: `eq`, `in` and `lt` there would compare
+  whole arrays. See [List fields](#list-fields-any-of-and-has).
 - Relation fields aren't filterable either — `PostWhere` only ever
   covers `Post`'s own scalar columns, not `author.name`.
 
@@ -512,6 +515,36 @@ let rows = db
 Test: `crates/cratestack-pg/tests/read_row_match.rs` (`COLLATE "C"` ordering against a column's own collation; it skips that
 comparison when the test database lacks the ICU collation `und-x-icu`).
 
+## List fields: `any_of` and `has`
+
+*(unreleased on main, after 0.24.0, [cratestack#1569](https://github.com/cratestack/cratestack/pull/1569), refs [#1448](https://github.com/cratestack/cratestack/issues/1448) and [#1450](https://github.com/cratestack/cratestack/issues/1450); Postgres, server-side Rust and REST/RPC)*
+With a [list field](../reference/scalars#list-fields-postgres-arrays) in the
+schema (`tags String[]`), two filters work with arrays:
+
+```rust
+// scalar column IN a list, as one array bind: id = ANY($1)
+db.ar_row().find_many().where_(ar_row::id().any_of([1_i64, 3, 99]));
+
+// the list column contains an element: $1 = ANY(tags)
+db.ar_row().find_many().where_(ar_row::tags().has("t2"));
+```
+
+- **`FieldRef::any_of(values)`** renders `col = ANY($1)` with a single array
+  bind, for any scalar column (`uuid[]`, `bigint[]` and `text[]` binds
+  included). An empty list matches no row.
+- **`FieldRef<M, Vec<T>>::has(element)`** renders `$1 = ANY(col)`, true when
+  the list column holds the element.
+- **REST and RPC:** `?<field>__has=x`, for example `?tags__has=b` or
+  `?refs__has=<uuid>`. It is reachable through the query only: the typed
+  `where` of the Rust, TypeScript and Dart clients has no `has`, and omits
+  list fields altogether.
+- **SQLite:** list fields are refused on a `sqlite` datasource. If `any_of`
+  is used through `where_` on the SQLite builders it fails with the binder's
+  error rather than running.
+
+To change a list in a bulk write, see `array_append` and `array_cat` in the
+next section.
+
 ## Bulk writes: set expressions and bounded batches
 
 *(unreleased on main, [cratestack#1535](https://github.com/cratestack/cratestack/pull/1535), refs [#1450](https://github.com/cratestack/cratestack/issues/1450); Postgres, server-side Rust)*
@@ -548,10 +581,13 @@ db.item()
 - **`.set_expr(column, expr)`** sets a column from an expression over the row's own columns.
   Repeat it for more columns, or combine it with `.set(input)` for plain values. `expr` is a
   `ValueExpr`: `item::attempts() + 1`, `item::attempts() - n`, `ValueExpr::greatest([..])`,
-  `::least([..])`, `::coalesce([..])` and `::array_append(array, element)`; `ValueExpr::column(field)`
+  `::least([..])`, `::coalesce([..])`, `::array_append(array, element)` and
+  `::array_cat(array, other)`; `ValueExpr::column(field)`
   and `ValueExpr::bind(value)` are the leaves. Every literal is a bind. The right-hand side
   reads the pre-update row, a column set twice is refused, and `@version` still bumps.
-  `array_append` binds a scalar element only (array binds are not supported yet).
+  `array_append` binds a scalar element; `array_cat` renders `array_cat(col, $1)` and binds `other`
+  as an array (a `Vec`). Both are Postgres only and work on a
+  [list field](../reference/scalars#list-fields-postgres-arrays).
 - **`.order_by(..)` and `.limit(n)`** bound the batch on both builders, rendered as
   `WHERE pk IN (SELECT pk FROM t WHERE <filters> AND <policy> ORDER BY .. LIMIT n)`. An ordering
   without a limit, or `n < 1`, is a `Validation` error; a filter is still required. Add a unique
@@ -560,8 +596,7 @@ db.item()
   when workers must not overlap.
 - **`.where_row_not_distinct_from(values)`** is the null-safe whole-row filter above.
 - Not implemented yet: `set_expr`, `.order_by` and `.limit` on the SQLite delegates (only the
-  null-safe filter op is there), `col = ANY($1)` with array binds, and a REST, RPC or
-  generated-client form. These are Rust builders with no generated surface.
+  null-safe filter op is there), and a REST, RPC or generated-client form of the bulk writes. These are Rust builders with no generated surface.
 
 ## Generated clients
 

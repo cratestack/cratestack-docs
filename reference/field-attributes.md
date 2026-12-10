@@ -567,9 +567,12 @@ audit row, and a mapped `@id` is recorded in it.
 | `?`    | Nullable / optional  | `notes String?`          |
 | `[]`   | List                 | `tags String[]`          |
 
-Lists are supported only for a subset of scalars in the current slice;
-banks running JSON columns prefer `@db.JsonB` on a `String` for richer
-payloads.
+Lists are supported only for a subset of scalars in the current slice:
+`String`, `Cuid`, `Int`, `BigInt`, `Float`, `Boolean`, `Uuid` and `DateTime`,
+as `NOT NULL` Postgres arrays, *(unreleased on main, after 0.24.0, [cratestack#1569](https://github.com/cratestack/cratestack/pull/1569))*
+and never on a `sqlite` datasource. See
+[List fields](./scalars#list-fields-postgres-arrays). Banks running JSON
+columns prefer `@db.JsonB` on a `String` for richer payloads.
 
 ## Composition
 
