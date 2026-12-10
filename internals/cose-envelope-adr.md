@@ -259,7 +259,7 @@ The goal is that every client and server surface can speak `application/cbor`,
 | Server, RPC | yes | `@stream` responses | — |
 | Server, REST | yes | list-returning procedures | — |
 | Rust client, RPC | yes | yes | placeholder, rejected (now sealed via `with_envelope`, 0.15.0) |
-| Rust client, REST (generated) | yes | the runtime has `post_list_streamed`; codegen never calls it | — |
+| Rust client, REST (generated) | yes | the runtime has `post_list_streamed`; codegen never calls it *(on `main`, unreleased: the generated `<proc>_streamed` exists)* | Sign1 chain verified on `main` (#1009) |
 | TypeScript client, RPC | yes (`@cratestack/cbor`) | yes | — |
 | TypeScript client, REST | **no**: `Accept: application/json` is hardcoded | **no** | — |
 | Dart client, RPC / Flutter | yes (FRB) | yes | placeholder, rejected (now sealed via `cose.dart`, 0.15.4) |
@@ -728,6 +728,16 @@ checkpoint = #6.48901(COSE_Sign1)               ; payload:
   offline store: a SQLite transaction per checkpoint window, committed when it verifies and rolled
   back when it doesn't.
 
+*Implementation status (unreleased on main, after 0.24.0, [cratestack#1553](https://github.com/cratestack/cratestack/pull/1553), refs [#1009](https://github.com/cratestack/cratestack/issues/1009)); the decision above is unchanged.*
+The Rust client implements both modes: `CratestackClient::with_stream_consumption(StreamConsumption::Verified | Optimistic)`,
+`Verified` by default, for `post_list_streamed`, the generated `<proc>_streamed` and `RpcClient::call_streaming`, with a Sign1
+envelope. `Verified` holds at most 16 MiB of uncovered items. A body that ends without its terminal checkpoint is
+`EnvelopeError::StreamIncomplete`; every other rejection is the coarse `Unverified` (section 10). A Mac0 envelope still refuses a
+stream locally (`StreamsUnsupported`), so a Sign1 client no longer does. The verifier is `CoseEnvelope::chain_verifier` (`ChainVerifier`,
+`ChainError`); `StreamFrameKind` and `CborSeqChunkDecoder::feed_frames` do the detection in Rust, and the TypeScript and Dart framers
+recognise tag 48901 and refuse it (section 11: verification is Rust only). The shared vectors are `conformance/cbor-seq/*48901*`.
+Still open: wasm/napi exports, the Flutter FFI decoder and the Flutter guard. See [Reading a signed stream](/guides/signed-transport#reading-a-signed-stream-from-the-rust-client).
+
 **Per-item mode** (each item its own COSE_Sign1 with `cti = seq`) is opt-in per op, for items that
 must be verifiable on their own later.
 
@@ -885,7 +895,7 @@ story per phase). The unsigned streaming it builds on is
 | Phase | Scope |
 |---|---|
 | **P0** | Accept this ADR. Async `CratestackEnvelope` + `Binding`. `cratestack-cose` with unary Mac0/Sign1 (EdDSA and ES256, Q2), AAD, `nonce` replay, and no hard-coded signature length (Q5). Axum + Rust client wiring behind `Required`/`Optional`, **including the §12 principal handoff**. Shared test vectors (fixed keys, deterministic Ed25519) checked in. |
-| **P1** | `chain` streams for `@stream`. Decoders learn tag 48901. `Verified`/`Optimistic` consumption. wasm/napi exports. Flutter guard lifted. COSE_KeySet endpoint and enrolment pinning. IANA registration of 48900/48901. |
+| **P1** | `chain` streams for `@stream`. Decoders learn tag 48901. `Verified`/`Optimistic` consumption (Rust client on `main`, #1553). wasm/napi exports. Flutter guard lifted. COSE_KeySet endpoint and enrolment pinning. IANA registration of 48900/48901. |
 | **P2** | `window` replay for device keys. Signed offline queue. Signed `/rpc/batch` upload. Idempotency key derived from `(kid, cti)` at L3. `HmacEnvelope` deprecation. |
 | **P3** | Resumable streams (`@stream(resumable)`). Signed subscription binding. `CborPackedCodec` (separate ticket). |
 

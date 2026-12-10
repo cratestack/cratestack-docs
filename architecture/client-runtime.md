@@ -1017,7 +1017,7 @@ The generated Dart APIs do not change. Only the Rust runtime config changes.
 The most important client-side features that still are not implemented end-to-end are:
 
 1. a raw exported ABI wrapper for direct Dart FFI consumers
-2. COSE envelope support through the Flutter wrapper (the Rust runtime seals and opens since cratestack#1007; the Flutter mirror seals and opens unary calls on `main` *(unreleased, after 0.24.0, cratestack#1551)*, and streams under an envelope are refused until cratestack#1009)
+2. COSE envelope support through the Flutter wrapper (the Rust runtime seals and opens since cratestack#1007; the Flutter mirror seals and opens unary calls on `main` *(unreleased, after 0.24.0, cratestack#1551)*, and streams under an envelope are refused there; the Rust client reads them as a verified chain on `main`, cratestack#1553, refs #1009)
 3. request signing and canonicalization on the runtime path
 4. generated typed Rust client output comparable to the generated Dart package output
 5. a public Flutter or Dart-facing persisted-state API
