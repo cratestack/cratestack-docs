@@ -1,6 +1,6 @@
 ---
 title: Upsert
-description: Insert-or-update on primary-key conflict via `.upsert(input)`, with policy enforcement, event/audit fan-out, and `@version` bumps handled by the runtime.
+description: Insert-or-update on primary-key conflict via `.upsert(input)`, with policy enforcement, event/audit fan-out, and `@version` bumps handled by the runtime. Unreleased on main, `insert_if_absent` also takes `ConflictTarget::any()` and `::expression(..)` and has INSERT-only forms.
 ---
 
 # Upsert
@@ -232,6 +232,71 @@ Pick `.insert_if_absent(..)` for a least-privilege, append-only role or a server
 `.do_nothing()` when the existing row must be locked and stay true until commit.
 
 This is a server-side Rust API only. There is no REST route, RPC procedure or generated client for it.
+
+### Targetless and expression-index targets, and an INSERT-only role
+
+*(unreleased on main, [cratestack#1532](https://github.com/cratestack/cratestack/pull/1532), closes [#1443](https://github.com/cratestack/cratestack/issues/1443))*
+`ConflictTarget` has two more shapes for a table with several unique indexes, or whose unique
+index is on an expression. Both are for `.insert_if_absent(..)` only, on Postgres and on the
+embedded `cratestack-rusqlite` delegate. `ConflictTarget` is `#[non_exhaustive]`, so a `match`
+on it needs a wildcard arm.
+
+| Target | Renders | Use it for |
+| --- | --- | --- |
+| `ConflictTarget::any()` | `ON CONFLICT DO NOTHING` | skip a conflict on **any** unique index |
+| `ConflictTarget::expression(&["member", "sha256(signed_bytes)"])` | `ON CONFLICT (member, (sha256(signed_bytes)))` | a unique index over an expression |
+
+- The expression list is SQL passed through verbatim from a `&'static [&'static str]`, so it
+  must be a compile-time constant, never request data. A plain identifier is written as is and
+  anything else is wrapped in parentheses.
+- `.where_index(..)` still adds a partial-index predicate to the expression form. On `any()`
+  it is rejected (`Validation`), as is an empty expression list.
+- **No read-back.** Neither shape names a plain column to look the existing row up by, so call
+  `.without_read_back()`; without it the call fails with a `Validation` error before anything
+  is written. A conflict reports `Existing(None)`.
+- **Upsert refuses them.** `.upsert(..)` and `.do_nothing()` probe and update by plain
+  columns, so they reject `any()` and `expression(..)` with a `Validation` error that names
+  `insert_if_absent`. An expression-index upsert is not implemented.
+
+#### No `RETURNING`: `run_without_returning`
+
+The plain `.run(..)` ends in `RETURNING`, which Postgres checks as a `SELECT` privilege, so it
+fails for a role granted `INSERT` only (the least-privilege outbox shape), even with
+`.without_read_back()`. For that role:
+
+```rust
+use cratestack::ConflictTarget;
+
+let inserted: bool = db
+    .outbox()
+    .insert_if_absent(CreateOutboxInput { token, member, body })
+    .on_conflict(ConflictTarget::any())
+    .run_without_returning(&ctx)
+    .await?;
+// true: this call inserted the row. false: a unique index already had it.
+```
+
+- `.run_without_returning(&ctx)` sends a bare `INSERT ... ON CONFLICT DO NOTHING` and returns
+  `bool`. `.run_in_tx_without_returning(&mut tx, &ctx)` runs it on a transaction and returns
+  `RunInTxOutcome<bool>` (read the value from `.value`). On the `.bind(ctx)` delegate the
+  `ctx` argument is dropped. Any conflict target works with it.
+- Privileges: `any()` needs `INSERT` only. An expression target also needs `SELECT` on the
+  columns it names, because Postgres reads them to infer the index; `GRANT SELECT (member, body)`
+  per column is enough.
+- The create policy still gates every call. A model with `@@emit(created)` or `@@audit` is
+  refused with a `Validation` error, since both record the inserted row and this form never
+  reads one.
+- Postgres only: SQLite has no roles, and the embedded delegate has no such method.
+
+#### `create_without_returning`
+
+`db.<model>().create_without_returning(input)` (and `.bind(ctx).create_without_returning(input)`)
+is a plain `INSERT` with no `RETURNING`, for the same `INSERT`-only role, where `.create(..)`
+fails. `.run(&ctx)` returns `()`; `.run_in_tx(&mut tx, &ctx)` returns `RunInTxOutcome<()>`.
+Create policies and the unique-violation mapping (`Conflict`) are as for `.create(..)`, and a
+model with `@@emit(created)` or `@@audit` is refused with a `Validation` error. Postgres only.
+
+REST, RPC and generated clients are unchanged: these are server-side Rust APIs.
 
 ## Server semantics
 
