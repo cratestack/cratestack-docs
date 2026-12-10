@@ -225,6 +225,58 @@ REST gains `POST` subscribe routes, `POST <procedure path>` and `POST /<plural>/
 - **Frame size:** every reader enforces a per-item size cap ([cratestack#1379](https://github.com/cratestack/cratestack/issues/1379)), as the WebTransport frame decoder already does.
 - **Back-pressure:** a reader that lags behind its buffer is ended with an `unavailable` error frame. The server never buffers without bound for a slow client.
 
+## Amendment: the cbor-seq batch upload
+
+*(unreleased on main, [cratestack#1000](https://github.com/cratestack/cratestack/issues/1000), story [#1023](https://github.com/cratestack/cratestack/issues/1023))*
+
+Status: accepted for implementation on 2026-12-10. Nothing here is released. The text above stays as accepted; this section appends to it.
+
+`POST /rpc/batch` takes one array, so nothing runs until the whole array has arrived, and a client flushing an offline queue holds every mutation in memory to build it. This amendment adds a second request shape, a CBOR sequence, that the server reads and dispatches as it arrives. It is the unsigned half of the signed batch upload in [ADR 0006 §7](./cose-envelope-adr). The array shapes are untouched: a JSON or CBOR array body is read, limited and answered exactly as before.
+
+### Request shape
+
+- **Media type:** `Content-Type: application/cbor-seq` (RFC 8742). Parameters are ignored and the match is case-insensitive.
+- **Item:** one CBOR `RpcRequest { id, op, input, idem? }`, the same frame the array carries. There is no outer array and no count; the body ends where the client stops.
+- **Dispatch:** an item is dispatched when its last byte has arrived, in arrival order, one at a time, through the same per-frame function the array form uses. So the rules of [Strict batch, no in-batch dependencies](#strict-batch-no-in-batch-dependencies) hold unchanged: every frame is its own transaction, an `@isolation` frame retries on its own, a frame cannot refer to another.
+- **Codec:** the router needs a CBOR codec. A router with only a JSON codec answers `415` before reading the body. Each frame is dispatched as a plain CBOR unary call; the response of a cbor-seq request is always cbor-seq, whatever `Accept` says.
+- **Headers:** the `Idempotency-Key` header is refused with `400`, as on the array form. Idempotency stays a per-frame concern.
+
+### Result correlation
+
+The response is `application/cbor-seq`: one `RpcResponseFrame { id, output?, error? }` per request item, in request order, written as each frame completes. `id` is the request's, as in the array form, so an order-only client can zip and a keyed client can look up.
+
+- **Partial failure** fails only its frame: a frame that cannot be dispatched (unknown op, an `input` that does not decode, a policy refusal) is answered with an `error` frame and the stream goes on.
+- **A failure of the stream itself** ends the response with the in-band error item cbor-seq responses already use, `Tag(48900, RpcErrorBody)`. Frames answered before it stand. No frame after it was dispatched. The HTTP status is `200` once the first byte is written, so the terminal item is how a client tells a short, failed stream from a complete one; a response that stops without it, or inside an item, is truncated.
+- **What ends a stream:** a body that is not well-formed CBOR, a body that stops inside an item, an item that is valid CBOR but not an `RpcRequest` (it has no `id`, so it cannot be answered as a frame), more than `BATCH_MAX_ITEMS` items, and a body past the size limit. The first three are `invalid_argument` with the messages `malformed cbor-seq batch body`, `cbor-seq batch body ends inside an item` and `batch item N is not an RpcRequest`; the last two are `invalid_argument` as well (`batch exceeds maximum of 1000 items`, `batch body exceeds the request size limit`).
+- **Garbage after valid frames:** the valid frames are answered first, whatever the chunking, and then the stream ends with the error. A trailing byte is not silently ignored.
+- **Before the first byte:** a refusal that happens before the body is read (the envelope is not authenticated, an `Idempotency-Key` header, no CBOR codec) is an ordinary error response with its own status and an `RpcErrorBody`, not a stream.
+
+### Limits
+
+The limits are enforced as bytes arrive, so a stream past a limit is cut off, not buffered.
+
+- **Items:** at most `BATCH_MAX_ITEMS` (1000). The 1001st complete item is refused and not dispatched. This differs from the array form, which counts the whole array and refuses it before dispatching anything: a stream cannot be counted up front, so the first 1000 frames have already run.
+- **Bytes:** the router's body limit (`body_limit_bytes`, `DEFAULT_BODY_LIMIT_BYTES` = 2 MiB by default) bounds the whole streamed body, counted as it arrives. A body past it ends the stream. The cut is at chunk granularity: frames wholly inside the chunks before the one that crosses the limit stand, and which those are depends on how the client's bytes were chunked. A deployment that flushes large queues passes a larger limit.
+- **Depth:** an item may nest 256 levels in the boundary scanner and 128 when it is decoded, the limits every other CBOR body already has.
+- **Memory:** the server holds the chunk it is reading and the item it is completing, and one frame's answer. The scanner rescans a pending partial item for each chunk, so an item arriving in tiny chunks costs more than the same bytes in a few large ones. The byte limit bounds that cost.
+
+### Authentication, idempotency, rate limiting
+
+- **Authentication:** the envelope is authenticated once, before the first byte of the body is read, against the method, path and headers and an **empty body**, as a subscription `GET` is. Every frame then shares that one verdict, as in the array form. An `AuthProvider` whose verdict is bound to the body hash cannot verify a streamed upload and refuses it at this point; signing the upload is [ADR 0006 §7](./cose-envelope-adr), out of scope here.
+- **Idempotency:** the same per-frame function, so the same behaviour. Note that the server reads a frame's `idem` into `RpcRequest` but does not act on it in either form today; a `Idempotency-Key` header is the only idempotency input a dispatch consumes, and `/rpc/batch` refuses it. Closing that is a separate piece of work and applies to both forms.
+- **Rate limiting:** `RateLimitLayer` counts the HTTP request, and `/rpc/batch` is always throttled wholesale (see `ratelimit/rpc_ops_filter.rs`). A cbor-seq batch is one request, as an array batch is. There is no per-frame hook in either form.
+- **Other layers in front:** the compact-keys layer rewrites only compact payload types, so a plain cbor-seq upload passes it unchanged. The envelope layer reads a `/rpc/batch` body as one unary message; a streamed upload through it is the ADR 0006 §7 work.
+
+### Clients
+
+The Rust, TypeScript and Dart generated clients send it: `RpcClient::batch_cbor_seq` (all frames, collected) and `batch_cbor_seq_streaming` (each answer as it arrives), `batchSeq()` on the TypeScript runtime, and `batchSeq` on the Dart HTTP adapter. Each builds the body from the frames it is given and sends it as one request body; what is incremental is the server's reading and the answers the client yields. A client that wants to generate frames while the upload is in flight needs a streaming request body, which the client transports do not offer yet. The REST binding has no batch endpoint, so it has no counterpart.
+
+### Rejected alternatives
+
+- **A count-prefixed or length-prefixed envelope** (`[n, item, item, ...]`). Rejected: it recreates the array's problem, since the count is only known once the client has built every frame.
+- **Answering the whole batch with an error status for a stream failure.** Rejected: a status cannot be changed after the first frame is written, and discarding answered frames would make the client re-send mutations that already ran.
+- **A distinct `batch-seq` route.** Rejected: the shape is a `Content-Type` choice on the route that exists, as the cbor-seq subscription binding is an `Accept` choice, so routing, rate limiting and the envelope layer need no new path.
+
 ## Read Next
 
 1. `../architecture/transport-architecture` for the codec / framing / envelope model that both bindings sit on top of.
