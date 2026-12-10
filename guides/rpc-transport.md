@@ -221,6 +221,11 @@ procedure ticks(args: TickerArgs): Tick[]
   @stream
 ```
 
+`@stream(resumable)` *(unreleased on main, after 0.24.0, [cratestack#1556](https://github.com/cratestack/cratestack/pull/1556))*
+is the same stream plus a promise that the producer can restart from a cursor, so a **signed** stream can be resumed with
+the `Cratestack-Resume` header. It changes nothing for an unsigned stream, and nothing yet in the generated clients; see
+[Resuming a signed stream](./signed-transport#resuming-a-signed-stream) for what is built and what is not.
+
 SSE (`text/event-stream`) is not implemented anywhere in the codebase today — it exists only as a forward-looking note in the RPC transport design doc, not as shipped behavior.
 
 ## Consuming streams

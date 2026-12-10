@@ -115,7 +115,16 @@ A procedure accepts only `@allow`, `@deny`, `@authorize`, `@api_version`, `@stat
 `@deprecated`, `@stream`, `@no_idempotency`, `@no_rate_limit`, `@isolation`, `@mcp`, (since 0.17.1) `@authn` and (since 0.19.7) `@device_auth`; a query
 only `@@sql`, `@allow` and `@deny`. Any other name, case or typo is refused with a suggestion, and
 so are whitespace before `(`, anything after the closing `)`, a missing argument list where one
-is required, and an argument list on `@stream`, `@no_idempotency` or `@no_rate_limit`. Several
+is required, and an argument list on `@no_idempotency` or `@no_rate_limit`. `@stream` takes no
+argument list but one: `@stream(resumable)` *(unreleased on main, after 0.24.0,
+[cratestack#1556](https://github.com/cratestack/cratestack/pull/1556), refs
+[#1019](https://github.com/cratestack/cratestack/issues/1019))*, see [Resuming a signed
+stream](/guides/signed-transport#resuming-a-signed-stream). Its grammar is closed: `@stream`, `@stream(resumable)` (inner
+spaces allowed) and nothing else. `@stream(checkpoint: 16|64|256)` is refused as planned ("not supported yet"), any
+other argument is refused naming `@stream(resumable)`, `@stream()` is refused, and a repeat of `@stream` in any
+spelling is refused ("more than one @stream"). `@stream(resumable)` carries every refusal of a bare `@stream`: a
+procedure that does not return a list (`T[]`), `@isolation`, `@device_auth`, `@mcp(tool)`, a subscription procedure and a
+computed-bearing item type. Several
 attributes on one procedure or query line are each read (`@no_idempotency @deny(…)`); attributes
 run together with no space (`@deny(x)@allow(y)`) are refused.
 
