@@ -218,11 +218,12 @@ test; that spelling was a compile error before.
 
 ### Upgrading
 
-Build every crate that expands a schema with a server-side macro: a refused literal is a compile
-error there, and nothing about it changes silently. `cratestack check` does not run the policy
-reader, so it still reports such a schema OK; to find these rules without building, run
-`cratestack contract ops --json` and look for the rule under `unanalysed`. No `.cstack` file in the framework repository other than the `contract ops`
-agreement fixture used a refused spelling; the three fixture models that did were removed.
+`cratestack check` refuses such a literal *(unreleased on main, after 0.24.0, [cratestack#1576](https://github.com/cratestack/cratestack/pull/1576), refs [#1392](https://github.com/cratestack/cratestack/issues/1392))*. It runs every model and view `@@allow` / `@@deny`, and every procedure, subscription and query `@allow` / `@deny`, through the same reader the macros use (`cratestack_policy::parse_policy_ast`), so it fails with the same message, naming the term and the character. It exits 1, in human and `--format json` output, at the attribute's file and line. Run `cratestack check` over every schema before you upgrade, including ones consumed only through `include_client_schema!`. A version of the CLI before that change still reports such a schema `schema OK`; there, build every crate that expands a schema with a server-side macro, where a refused literal is a compile error.
+
+`cratestack contract ops` is unchanged: it does not refuse, and still lists such a rule under `unanalysed`
+(`cratestack contract ops --json`). No `.cstack` file in the framework repository other than the `contract ops`
+agreement fixture used a refused spelling; the three fixture models that did were removed, and
+`cratestack check` over every tracked `.cstack` refuses none.
 
 Unescaping literals the way `@regex` does, and sharing the reader with `@regex` and `@default`, is
 not done: it would change what the refused spellings mean, so it is a separate, later breaking

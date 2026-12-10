@@ -15,7 +15,7 @@ representation.
 |------------|----------------------------------|-------------------|--------------------------------------------------------|
 | `String`   | `String`                         | `TEXT`            |                                                        |
 | `Cuid`     | `String`                         | `TEXT`            | Validated as a CUID at the framework boundary.         |
-| `Int`      | `i64`                            | `BIGINT`          | A JSON number. Still 64-bit — see [`BigInt`](#bigint). |
+| `Int`      | `i64`                            | `BIGINT`          | A JSON number. Still 64-bit — see [`BigInt`](#bigint). With `@db.SmallInt` / `@db.Integer` it is `i16` / `i32` — see [16- and 32-bit `Int`](#16-and-32-bit-int). |
 | `BigInt` *(since 0.15.4)* | `cratestack::BigInt` (wraps `i64`) | `BIGINT` | A decimal **string** on the wire. See [`BigInt`](#bigint). |
 | `Float`    | `f64`                            | `DOUBLE PRECISION`| Avoid for money — use `Decimal`.                       |
 | `Boolean`  | `bool`                           | `BOOLEAN`         |                                                        |
@@ -28,6 +28,47 @@ representation.
 Type modifiers `?` (optional) and `[]` (list) apply on top of any scalar
 where the underlying SQL type supports it. A list field is covered under
 [List fields](#list-fields-postgres-arrays) below.
+
+## 16- and 32-bit `Int`
+
+*(unreleased on main, after 0.24.0, [cratestack#1579](https://github.com/cratestack/cratestack/pull/1579), refs [#1448](https://github.com/cratestack/cratestack/issues/1448))*
+`Int` is `BIGINT` and `i64`. To bind a model to a table whose column is `smallint` or `integer`
+without altering it, put a native-type attribute on the field:
+
+```cstack
+model Ticket {
+  id       Int @id
+  state    Int @db.SmallInt
+  attempts Int @db.Integer
+}
+```
+
+| Attribute | Postgres type | Rust type |
+|-----------|---------------|-----------|
+| none | `BIGINT` | `i64` |
+| `@db.SmallInt` | `SMALLINT` | `i16` |
+| `@db.Integer` | `INTEGER` | `i32` |
+
+- **Where it goes:** an `Int` or `Int?` model field on a `postgresql` datasource. A plain `Int` is
+  unchanged. `Int(16)` is not a type.
+- **Refused, naming the field:** on any other type, on `Int[]`, on a `sqlite` datasource (SQLite
+  integers are all 64-bit), both widths on one field, beside `@version` (the version is incremented
+  in SQL), and with a `@default` the column cannot hold. `@range` and `@default` work as on an `Int`;
+  a `@default` outside the column's range is refused.
+- **Rust:** the model, the create and update inputs and the typed filters use `i16` / `i32`. The
+  row decoder reads `int2` / `int4` at the right width.
+- **REST and RPC, JSON and CBOR:** a request value outside the column's range is a client error (a
+  body that does not decode, or a query value that does not parse), never a panic or a silent wrap,
+  on a create, a patch, a filter and an RPC batch frame. The field's JSON Schema carries the
+  column's minimum and maximum.
+- **Migrations:** the DDL is `SMALLINT` / `INTEGER`. Narrowing an existing `BIGINT` column is a
+  forward-only (destructive) migration. See [Migrations](../guides/migrations).
+- **Introspection:** `migrate baseline` reads `int2` / `int4` back as `Int @db.SmallInt` /
+  `Int @db.Integer` (they were unmapped), so an `Int` field over a live `int4` column is reported
+  as drift. `int2[]` / `int4[]` stay unmapped, and a live `smallint` is not drift from an ordinal
+  enum, which is stored as one. See [Adopting an existing database](../tooling/migrate-baseline).
+- **Clients:** the Rust client uses `i16` / `i32`. The TypeScript client types it `number` and the
+  Dart client `int`; neither needed a codegen change.
 
 ## List fields (Postgres arrays)
 
@@ -156,7 +197,8 @@ ids from another system).
 ::: info
 **`Int` has not changed.** The planned cutover that makes `Int` a 32-bit
 integer (`i32`, `INTEGER`) has not landed. Today `Int` is still an `i64`,
-still `BIGINT`, and still a JSON number, and a schema that declares no
+still `BIGINT`, and still a JSON number (for a narrower column, opt in per
+field with [`@db.SmallInt` / `@db.Integer`](#16-and-32-bit-int)), and a schema that declares no
 `BigInt` generates what it generated before. A `BigInt` field is the way to
 opt in to exact 64-bit transport now.
 :::

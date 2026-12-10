@@ -179,7 +179,7 @@ model Ticket {
 | Field type | Write | Migration writes |
 |------------|-------|------------------|
 | `Boolean` | `true` or `false` | `true` / `false` |
-| `Int`, `BigInt` | an integer inside the 64-bit range | the number |
+| `Int`, `BigInt` | an integer inside the 64-bit range; for `Int @db.SmallInt` / `@db.Integer`, inside the 16- or 32-bit range | the number |
 | `Float` | a finite number, such as `1.5` or `2e3` | the number |
 | `Decimal` | a plain decimal, such as `12.50` | the number |
 | `String`, `Cuid`, `Uuid`, `DateTime` | a quoted string, `"…"` or `'…'`; a backslash escapes the next character. A `Uuid` must be a UUID and a `DateTime` an RFC 3339 timestamp | a single-quoted SQL string |
@@ -595,6 +595,16 @@ as `NOT NULL` Postgres arrays, *(unreleased on main, after 0.24.0, [cratestack#1
 and never on a `sqlite` datasource. See
 [List fields](./scalars#list-fields-postgres-arrays). Banks running JSON
 columns prefer `@db.JsonB` on a `String` for richer payloads.
+
+## Native integer widths: `@db.SmallInt` and `@db.Integer`
+
+*(unreleased on main, after 0.24.0, [cratestack#1579](https://github.com/cratestack/cratestack/pull/1579), refs [#1448](https://github.com/cratestack/cratestack/issues/1448))*
+On an `Int` or `Int?` field of a `postgresql` datasource, `@db.SmallInt` binds the field to a
+`SMALLINT` column (Rust `i16`) and `@db.Integer` to an `INTEGER` column (Rust `i32`). A plain `Int`
+stays `BIGINT` / `i64`. The attribute is refused on any other type, on `Int[]`, on a `sqlite`
+datasource, with both widths, beside `@version`, and with a `@default` outside the column's range;
+`@range` is checked against the width. The full behaviour (wire errors, migrations, introspection,
+clients) is under [16- and 32-bit `Int`](./scalars#16-and-32-bit-int).
 
 ## Composition
 

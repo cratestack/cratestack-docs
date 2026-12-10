@@ -23,6 +23,10 @@ This page walks that command end to end against a real, dockerized Postgres 18 d
 below is copied verbatim from an actual run — see [Verification](#verification) at the end for the
 exact setup.
 
+::: info
+Introspection reads a `smallint` (`int2`) column as `Int @db.SmallInt` and an `integer` (`int4`) column as `Int @db.Integer` *(unreleased on main, after 0.24.0, [cratestack#1579](https://github.com/cratestack/cratestack/pull/1579))*. They were unmapped before. A schema that declares such a column as a plain `Int` is reported as drift; add the attribute to bind it. `int2[]` / `int4[]` stay unmapped. See [16- and 32-bit `Int`](../reference/scalars#16-and-32-bit-int).
+:::
+
 ## Prerequisites
 
 - A live Postgres database reachable from wherever you run `cratestack`. Baselining is

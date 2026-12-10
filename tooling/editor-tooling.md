@@ -187,7 +187,7 @@ cargo run -p cratestack-cli -- check --schema path/to/schema.cstack --format jso
 
 This is useful for:
 
-* CI validation
+* CI validation (since [cratestack#1576](https://github.com/cratestack/cratestack/pull/1576), unreleased on main after 0.24.0, `check` also refuses an ambiguous [policy string literal](../reference/auth-support-matrix#policy-string-literals), exit 1, with the term, file and line, in human and JSON output)
 * fallback editor integrations outside VS Code
 * smoke-testing parser and semantic diagnostics without starting the LSP
 
