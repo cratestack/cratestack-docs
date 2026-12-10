@@ -12,7 +12,7 @@ the generated builders genuinely cannot express — two aggregates in one
 round trip, a `FILTER (WHERE …)` clause, a `GROUP BY … HAVING`, a CTE.
 
 *(Unreleased on main)* A plain `GROUP BY` with several aggregates and per-aggregate `FILTER` no longer needs a
-query block: see [Grouped aggregates](./find-many#grouped-aggregates). `HAVING` and CTEs still do.
+query block: see [Grouped aggregates](./find-many#grouped-aggregates). `HAVING` no longer needs one either ([cratestack#1539](https://github.com/cratestack/cratestack/pull/1539), see [Keep only some groups](./find-many#keep-only-some-groups-having)); grouping by an expression and CTEs still do.
 
 Before this, those reads forced a direct `sqlx` dependency and a hand-written
 `db.pool()` call, which gets none of the three guarantees above.

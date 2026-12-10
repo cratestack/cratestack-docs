@@ -192,6 +192,115 @@ registry.revoke(&kid);
   revoked key and a never-registered one both get the coarse, unsigned `401`.
 - `len()` and `is_empty()` report how many keys are held.
 
+## Publishing the server's keys and pinning them
+
+::: warning
+**Unreleased on main (after 0.24.0)**, [cratestack#1541](https://github.com/cratestack/cratestack/pull/1541),
+the first slice of [#1012](https://github.com/cratestack/cratestack/issues/1012) (ADR 0006 section 8).
+**The generated clients do not fetch the key set or store the pins yet** (#1012 is open: the Rust
+client has no enrolment flow to hook into, TypeScript and Dart follow). Today the pieces exist on
+both sides, and you join them in your own code.
+:::
+
+A client that verifies the server's sealed responses needs the server's verification keys. Hand
+them out over a plain endpoint and trust only the ones pinned at enrolment: the key set is fetched
+over the network, so a key in it is never trusted on its own.
+
+**Publish.** `cratestack_axum::cose_keys::cose_keys_router(&[CoseVerifyKey])` (feature `cose`)
+serves a COSE_KeySet at `/.well-known/cratestack/cose-keys` (`Content-Type:
+application/cose-key-set`, `Cache-Control: public, max-age=300`). Merge it next to `jwks_router`.
+
+```rust
+// The signing key first, then the keys kept for rotation.
+let keys = [new_signer.verify_key(), old_signer.verify_key()];
+let app = axum::Router::new()
+    .merge(generated_router.layer(envelope_layer))
+    .merge(cratestack_axum::cose_keys::cose_keys_router(&keys)?); // no state, no layer
+```
+
+- It takes `CoseVerifyKey`s only, which hold no private half, and refuses an HMAC key (a MAC
+  secret is the signing key) with a `Validation` error, as it does an empty or oversized set
+  (at most 32 keys, `MAX_KEYSET_KEYS`). No private key can reach the endpoint.
+- The set is encoded once, when the router is built. Ed25519 and P-256 keys are supported; each
+  COSE_Key carries `kty`, `kid` (the first 8 bytes of the RFC 9679 thumbprint), `alg` and the
+  public coordinates, in deterministic order.
+- The route is a plain `GET`; mount it outside the envelope layer, or under a policy that leaves
+  it `Off`, since a client fetches it before it can verify anything.
+- Constants: `COSE_KEYS_WELL_KNOWN_PATH`, `COSE_KEY_SET_MEDIA_TYPE` (in
+  `cratestack_cose::keyset`) and `COSE_KEYS_CACHE_CONTROL`.
+
+**Pin at enrolment.** `cratestack_auth::EnrollResponse` gains `server_key_thumbprints` (wire name
+`serverKeys`; skipped when empty, so existing golden bytes are unchanged). Fill it with
+`cratestack_cose::keyset::pin_of(&key)` for every key the server will sign with, old and new
+together: each is the full 32-byte thumbprint as 43 characters of unpadded base64url. **Breaking
+for code that builds `EnrollResponse` with a struct literal:** add
+`server_key_thumbprints: Vec::new()`. No built-in enrolment handler fills the field for you.
+
+**Verify.** On the client, `parse_pins(&response.server_key_thumbprints)?` gives the pins, and
+`PinnedVerifierResolver::from_keyset(&bytes, &pins)?` (or `::new(decode_cose_keyset(&bytes)?,
+&pins)`) is a `CoseVerifierResolver` that resolves only published keys whose thumbprint was
+pinned. A published but unpinned key is unknown, however well it verifies. If none of the
+published keys is pinned it fails with a `Validation` error, because the client was handed the
+wrong set. `decode_cose_keyset` is as strict as the encoder is deterministic: an unknown or
+private (`d`) parameter, a `kid` that is not the key's own thumbprint prefix, an `alg` that does
+not match the key type, an off-curve point and trailing bytes are all refused.
+
+**Rotation.** Publish the new key first and keep the old one after it, and put *both* thumbprints
+in the enrolment response; the `kid` on each sealed response then selects the key. A key added
+later is not trusted by a client that pinned earlier: the pin, not the set, is the trust anchor,
+so the set may be cached for five minutes at worst delaying a new key, never granting trust.
+Devices enrolled before a rotation need re-pinning to learn a key you add afterwards.
+
+Tests: `crates/cratestack-cose/tests/keyset.rs`, `crates/cratestack-axum/src/cose_keys_tests.rs`.
+
+## Sign1 devices and Mac0 services on one router
+
+::: warning
+**Unreleased on main (after 0.24.0)**, [cratestack#1542](https://github.com/cratestack/cratestack/pull/1542)
+(refs [#1078](https://github.com/cratestack/cratestack/issues/1078)). Additive.
+:::
+
+A `CoseEnvelope` has one mode, so one router could not accept both device requests (COSE_Sign1)
+and service requests (COSE_Mac0). `envelope_layer::CompositeEnvelope::new(sign1, mac0)` (feature
+`cose`) is a `ServerEnvelope` over two server-role envelopes, and goes anywhere an envelope does:
+the generated `envelope_layer(..)` takes it, as does `EnvelopeLayer::builder(..)`, on REST and
+RPC under any policy.
+
+```rust
+use cratestack::envelope_layer::CompositeEnvelope;
+
+// Two ordinary server envelopes, each with its own signer, resolver and nonce store.
+let sign1 = CoseEnvelope::server(CoseMode::Sign1, Arc::new(server_signer), Arc::new(devices),
+    Arc::new(InMemoryNonceStore::new())).build()?;
+let mac0 = CoseEnvelope::server(CoseMode::Mac0, Arc::new(server_mac_signer), Arc::new(services),
+    Arc::new(InMemoryNonceStore::new())).build()?;
+
+let composite = CompositeEnvelope::new(sign1, mac0)?; // optionally .unsigned_reply(CoseMode::Sign1)
+let envelope_layer = cratestack_schema::axum::envelope_layer(composite, policy, "payments").build()?;
+```
+
+- **The leading CBOR tag alone picks the envelope.** `0xd2` (tag 18) goes to the Sign1 envelope and
+  `0xd1` (tag 17) to the Mac0 one. Any other leading byte (no tag, a non-minimal tag, an empty
+  body) is the layer's coarse unsigned `401`, with no key lookup. The `cose-type` parameter of
+  `Content-Type`, `Accept` and the key id never select an envelope.
+- **No fallback, no crossing.** A refusal by the chosen envelope is final; the other is never
+  tried, so a Mac0 message never reaches the device keys nor a Sign1 message the service keys.
+  Each inner envelope also refuses the other tag and algorithm family on its own, and the
+  composite checks the verified algorithm against the form.
+- **The response is in the request's form.** A Mac0 request is answered with `cose-mac0`, a Sign1
+  request with `cose-sign1`, so a caller is never asked to verify with a key it does not hold. The
+  principal is the usual `cose:<hex thumbprint>` of whichever key verified.
+- **`new` refuses** (`Validation`) a swapped pair, a client-role envelope, or two envelopes of one
+  mode, so a wiring mistake fails at startup, not on the first request.
+
+**Limit: an unsigned request has no form to answer in.** Under `Optional` with a
+`Cratestack-Nonce`, an unsigned request can have its response sealed; under the composite there is
+no request form to follow, so that response is a local `500` **unless you call
+`.unsigned_reply(CoseMode)`**, which names the mode to seal it in. The composite never picks one
+for you. Also not covered: streams (ADR 0006 P1; see [Limits](#limits)).
+
+Tests: `crates/cratestack-axum/src/envelope_layer/tests/composite*.rs`.
+
 ## Modes
 
 An `EnvelopePolicy` picks a mode per op. `EnvelopeMode` is itself a policy (one mode for every
@@ -526,7 +635,7 @@ Each mechanism is a trait with the decided default installed by the builder:
 
 | Trait | Default | Replace it to |
 | --- | --- | --- |
-| `ServerEnvelope` | `CoseEnvelope` (feature `cose`) | put another verifier/signer behind the layer (a KMS/HSM one, the Sign1 + Mac0 composite of cratestack#1078). For COSE keys in a KMS, a custom `CoseSigner` / `CoseVerifierResolver` on `CoseEnvelope` is usually less work. |
+| `ServerEnvelope` | `CoseEnvelope` (feature `cose`) | put another verifier/signer behind the layer (a KMS/HSM one; the Sign1 + Mac0 composite is [`CompositeEnvelope`](#sign1-devices-and-mac0-services-on-one-router), unreleased on main (after 0.24.0)). For COSE keys in a KMS, a custom `CoseSigner` / `CoseVerifierResolver` on `CoseEnvelope` is usually less work. |
 | `EnvelopePolicy` | none (required) | pick a mode per op. |
 | `BindingResolver` | `RestBindingResolver` / `RpcBindingResolver` | bind a router mounted in a way they cannot see through; returns a `Resolution` (`Op`, `NotAnOp`, `MethodNotAllowed`, `Unresolved`). |
 | `PrincipalMapper` | `ThumbprintPrincipal` (`cose:<hex thumbprint>`) | charge a signer to something coarser (its owner, its tenant). Async and fallible. |
@@ -1616,8 +1725,15 @@ At the deadline the stream ends with a terminal `unavailable` frame, message `st
 - **A claim object has no freshness or replay check.** It is a different format from the envelope
   (see [Claim objects](#claim-objects)): the crate verifies the signature and leaves `exp`, `aud`
   and `cti` to your code. *(Since 0.17.0, [cratestack#1231](https://github.com/cratestack/cratestack/issues/1231).)*
-- **One envelope per layer.** A router accepting Sign1 devices and Mac0 services at once needs
-  the composite of cratestack#1078.
+- **One envelope per layer**, up to the composite. Through 0.24.0 a router accepting Sign1 devices
+  and Mac0 services at once was not possible; *(unreleased on main (after 0.24.0))* use
+  [`CompositeEnvelope`](#sign1-devices-and-mac0-services-on-one-router). Under it, a response to an
+  unsigned request is a `500` unless `.unsigned_reply(..)` is set.
+- **Clients do not fetch the server's key set yet.** The key set is published and the pins are
+  carried in the enrolment response *(unreleased on main (after 0.24.0))*, but no generated client
+  fetches the set or stores the pins ([#1012](https://github.com/cratestack/cratestack/issues/1012)
+  is open); see
+  [Publishing the server's keys and pinning them](#publishing-the-servers-keys-and-pinning-them).
 - **The generated clients carry no signing code of their own.** ADR 0006 §11 has Dart and
   TypeScript use the Rust implementation rather than a second one, so a Dart or Flutter app seals
   through [`cratestack_cbor`](#the-dart-client) (since 0.15.4,
