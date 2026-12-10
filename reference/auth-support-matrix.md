@@ -218,9 +218,10 @@ test; that spelling was a compile error before.
 
 ### Upgrading
 
-Run `cratestack check` (or build) over every schema, including ones consumed only through
-`include_client_schema!`. A schema with a refused literal stops compiling, and nothing about it
-changes silently. No `.cstack` file in the framework repository other than the `contract ops`
+Build every crate that expands a schema with a server-side macro: a refused literal is a compile
+error there, and nothing about it changes silently. `cratestack check` does not run the policy
+reader, so it still reports such a schema OK; to find these rules without building, run
+`cratestack contract ops --json` and look for the rule under `unanalysed`. No `.cstack` file in the framework repository other than the `contract ops`
 agreement fixture used a refused spelling; the three fixture models that did were removed.
 
 Unescaping literals the way `@regex` does, and sharing the reader with `@regex` and `@default`, is
