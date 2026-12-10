@@ -27,9 +27,12 @@ covers the payload **and** what the request was for: the service, the method, th
 its parameters, the query, the op's wire contract, and the `Idempotency-Key` / `If-Match` headers.
 
 This is ADR 0006's P0 scope: unary messages and `nonce` replay protection. Streams (`chain`
-mode) are P1, so a signed request never gets a *sealed* stream (see [Limits](#limits)); the one
+mode) are P1, so through 0.24.0 a signed request never got a *sealed* stream (see [Limits](#limits)); the one
 exception is a subscription marked `@frames(unsigned)`, whose open is signed and whose frames are
-plain hints (see [Signed subscriptions](#signed-subscriptions-frames-unsigned)).
+plain hints (see [Signed subscriptions](#signed-subscriptions-frames-unsigned)). *(Unreleased on main
+(after 0.24.0).)* The server half of `chain` mode, [Signed streams](#signed-streams-chain-mode), and the
+`window` replay mode for device keys, [Device counters](#device-counters-window-replay-mode), are on
+`main`; no client verifies a chain yet.
 
 Use it when a TLS terminator, a proxy or a message queue sits between the client and the
 service and must not be able to alter or replay a request: payments, device commands,
@@ -115,6 +118,7 @@ passes (the root), whichever order they come in. The other builder calls:
 | `.principal_mapper(..)` | `ThumbprintPrincipal` | What the signer is charged to. |
 | `.response_seal_policy(..)` | `AcceptNamesEnvelope` | Under `Optional`, which unsigned responses are sealed. |
 | `.max_body_bytes(n)` | `DEFAULT_MAX_BODY_BYTES` | The request body the layer buffers (`413` beyond). |
+| `.stream_checkpoint(StreamCadence { .. })` *(unreleased on main (after 0.24.0))* | 64 items, 32 KiB, 2 s | When a signed `@stream` answer in [chain mode](#signed-streams-chain-mode) emits a checkpoint. A zero limit is refused by `.build()`. |
 | `.max_contract_trials(n)` | `DEFAULT_MAX_CONTRACT_TRIALS` (4) | For a request that names no digest (no `Cratestack-Contract` header), how many of the op's accepted digests are tried, newest first. |
 
 Without the generated function, `EnvelopeLayer::builder(envelope, audience,
@@ -300,6 +304,78 @@ no request form to follow, so that response is a local `500` **unless you call
 for you. Also not covered: streams (ADR 0006 P1; see [Limits](#limits)).
 
 Tests: `crates/cratestack-axum/src/envelope_layer/tests/composite*.rs`.
+
+## Device counters: `window` replay mode
+
+::: warning
+**Unreleased on main (after 0.24.0)**, [cratestack#1546](https://github.com/cratestack/cratestack/pull/1546)
+(refs [#1014](https://github.com/cratestack/cratestack/issues/1014), ADR 0006 section 5). Additive, server
+side only. **The client-side counter is not part of this change** (the [offline
+queue](#the-offline-queue) is the one place that has it, Rust and SQLite only), the idempotency key
+derived from `(kid, cti)` is not built, and the generated layer has no switch that picks `window` per
+key class.
+:::
+
+`nonce` mode (`CoseEnvelope::server`) refuses a request whose `iat` is outside a skew window and
+remembers every `cti` it has seen. That does not suit a device that queued a mutation offline and
+uploads it days later: the request is too old. `window` mode (`CoseEnvelope::server_windowed`)
+drops the clock check and tracks, per `kid`, the highest counter accepted plus a bitmap of the
+counters seen just below it (RFC 4303 section 3.4.3). State is O(1) per device, a request stays valid however
+long it waited while its counter is new, and out-of-order delivery inside the window is tolerated.
+
+```rust
+use std::sync::Arc;
+
+use cratestack::cose::{CoseEnvelope, CoseMode};
+use cratestack::InMemoryReplayWindowStore;
+
+let envelope = CoseEnvelope::server_windowed(
+    CoseMode::Sign1,
+    Arc::new(server_signer),
+    Arc::new(device_resolver),                      // any `CoseVerifierResolver`
+    Arc::new(InMemoryReplayWindowStore::default()), // 64 counters
+)
+.build()?;
+```
+
+- **The counter is the request's `cti`**: a minimal big-endian integer of 1 to 4 bytes (a `u32`).
+  A random 16-byte `cti`, or a non-minimal counter such as `00 01`, is the coarse `401`. A client
+  seals under a counter with `SealCall::counter(n)` or `CoseEnvelope::with_counter(n)`;
+  `CoseEnvelope::counter_cti(n)` is the byte form.
+- **`iat` is not compared with the clock.** A request signed days ago opens while its counter is
+  new. That is the point, and the cost: a sealed request that was captured and never delivered stays
+  replayable until newer counters push it below the window, so keep it for device keys.
+- **The window** is the 64 counters `highest - 63 ..= highest` by default, up to 256
+  (`DEFAULT_WINDOW`, `MAX_WINDOW`). A counter above the highest moves the window; one inside it
+  and unseen is accepted (out of order is fine); one seen already is a replay; one at or below the
+  floor (`highest - window`) is too old. All three refusals are the same coarse `401`, so a client
+  cannot tell them apart.
+- **The counter is recorded only after the signature verified**, so a forged message cannot burn
+  a legitimate counter.
+- **It fails closed.** A store that cannot answer (Redis or Postgres down) makes the request a
+  `500` and the handler never runs. Nothing is accepted on an error.
+- **`nonce` mode is unchanged** and stays the mode for service keys. The composite
+  ([above](#sign1-devices-and-mac0-services-on-one-router)) takes one Sign1 and one Mac0 envelope,
+  so a `server_windowed` Sign1 envelope for devices next to a `server` Mac0 envelope for services
+  fits it; two Sign1 envelopes (one `window`, one `nonce`) do not, and nothing else picks the mode
+  per key class yet.
+
+Pick the store by how many replicas answer:
+
+| Store | Where | Notes |
+| --- | --- | --- |
+| `InMemoryReplayWindowStore::new(window)` / `::default()` | `cratestack-core` (re-exported by the facades) | One process. State is lost on restart, which reopens the window for every device. |
+| `SqlxReplayWindowStore::new(pool)` | `cratestack-sqlx`, re-exported by `cratestack-pg` (feature `postgres`) | One conditional `INSERT .. ON CONFLICT DO UPDATE .. WHERE` per counter over a `bit(256)` column. Call `ensure_schema().await?` once (or run `ddl()` in your migrations). `.with_window(n)` and `.with_table(name)` (a plain lowercase identifier, at most 63 bytes) configure it; the default table is `cratestack_replay_window`. |
+| `RedisReplayWindowStore::open(url, key_prefix)` / `::from_client(client, key_prefix, window)` | `cratestack-redis` | One Lua script per counter over two keys that share a hash tag, so replicas racing on one counter cannot both win. |
+
+**The Redis keys never expire.** A TTL would silently reopen the window for a device that is quiet
+for a while, so the two keys per device (`{<prefix>:rw:<hex kid>}:h` and `:b`) stay until you
+delete them. Delete them when a device key is revoked, and budget for one pair per device ever
+enrolled. The in-memory store loses its state on restart instead, and the Postgres row is yours to
+delete.
+
+The rule is `WindowState` in `cratestack-core`, which the Redis script and the Postgres statement mirror. Tests: `crates/cratestack-cose/tests/replay_window.rs`,
+`crates/cratestack-redis/tests/replay_window.rs` (skips without a Redis).
 
 ## Modes
 
@@ -602,7 +678,7 @@ it puts the compact types first in `Cratestack-Payload-Accept`, seals its reques
 after that op has answered compact once, and goes back to named after an unsigned `415` (that one
 call fails; it is not retried). The TypeScript client does the same *(since 0.19.4)*. A layer that never lists the compact types answers named, so the
 client never sends it a body it cannot read. Signed streams stay plain: no `+cbor-seq` type is
-sealable.
+sealable, and a chain-mode stream (`application/vnd.cratestack.cose-seq+cbor-seq`) is not sealed as one message either; see [Signed streams](#signed-streams-chain-mode).
 
 A runnable server and client pair is in
 [`examples/signed-compact`](https://github.com/cratestack/cratestack/tree/main/examples/signed-compact).
@@ -898,7 +974,8 @@ A signer that builds for both targets uses
 with an unsigned `401`. So the client marks sealed requests non-idempotent for
 `reqwest-middleware` (`RequestIdempotency::new(false)`, whatever the method), and a retry layer
 has to send the call again through the client, which reseals it, instead of replaying the
-bytes.
+bytes. The [offline queue](#the-offline-queue) is the one exception: it
+replays bytes sealed under a counter, which only a `window` server accepts.
 
 **The FFI runtime.** `RuntimeHandle::with_envelope(config, envelope, contracts)` (the generated `OP_CONTRACTS`) takes the
 envelope out of band, because keys cannot travel in `RuntimeConfigWire`; the config names it with
@@ -909,6 +986,67 @@ one of the existing error codes with an `envelope_*` `remote_code`
 (`envelope_unsigned`, `envelope_contract_unsupported` (with HTTP status `426`),
 `envelope_unverified`, `envelope_seal`, `envelope_open`, `envelope_unexpected_payload_type`,
 `envelope_streams_unsupported`, `envelope_unsigned_frames_refused` *(since 0.20.4)*).
+
+**The Flutter runtime** *(unreleased on main (after 0.24.0), [cratestack#1551](https://github.com/cratestack/cratestack/pull/1551), refs [#1011](https://github.com/cratestack/cratestack/issues/1011))*. `cratestack-client-flutter` (feature `cose`) has `FlutterRuntime::with_envelope(config, &FlutterClientEnvelope, OP_CONTRACTS)`, which hands the envelope to `RuntimeHandle::with_envelope`, so one implementation seals. A signed unary call works in Sign1 and Mac0; `FlutterRuntimeEnvelope` gains `CoseMac0`. The config must name the envelope's mode, the codec must be CBOR and raw requests must be RPC ones, else `BadInput`. `FlutterRuntime::new` still refuses a config that names an envelope, with a `BadInput` that points at `with_envelope`. **A stream under an envelope is refused** as `envelope_streams_unsupported` until [#1009](https://github.com/cratestack/cratestack/issues/1009). Test: `crates/cratestack-client-flutter/tests/cose_runtime.rs` (the live round trip needs the `cose_roundtrip_server` example; `just cbor-verify-package` builds it).
+
+### The offline queue
+
+::: warning
+**Unreleased on main (after 0.24.0)**, [cratestack#1550](https://github.com/cratestack/cratestack/pull/1550)
+(refs [#1015](https://github.com/cratestack/cratestack/issues/1015), ADR 0006 sections 5 and 7).
+**Rust client and the SQLite store only.** There is no TypeScript, Dart, Redis or JSON-file queue, and
+**flush does not verify the server's answer**: the signature of a reply is not checked, because the
+request digest and binding it would need are not persisted. Upload over `/rpc/batch` and the
+idempotency-key retry path are not built.
+:::
+
+A mutation made offline must be sealed when the user makes it, not when the network returns:
+the signature then carries the time of the action, and a server in [`window` mode](#device-counters-window-replay-mode)
+accepts it however long it waited. `OfflineQueue` (feature `cose` of the Rust client) does that.
+
+```rust
+use std::sync::Arc;
+
+use cratestack::client_rust::{OfflineQueue, RouteRef, SealCall};
+use cratestack_client_store_sqlite::SqliteStateStore;
+
+// `envelope` is a `ClientEnvelope` that signs with the device key.
+let store = Arc::new(SqliteStateStore::open("device.sqlite")?);
+let queue = OfflineQueue::new(envelope, store);
+
+// Offline: seal now with the next counter, persist the bytes and the counter together.
+let call = SealCall::new("POST", RouteRef::new("/charges", &[]), contract_sha)
+    .payload(&body, "application/cbor");
+let counter = queue.enqueue(call, "https://api.example.com/charges").await?;
+
+// Online: replay the stored bytes in counter order.
+let report = queue.flush(&reqwest::Client::new()).await?;
+// report.delivered: Vec<u32>, report.rejected: Vec<Rejection { counter, status }>,
+// report.stopped: Option<FlushStop { counter, reason }>
+```
+
+- **Counter and bytes in one write.** The counter lives in the store (`OfflineQueueStore::last_counter`),
+  never in memory, and `OfflineQueueStore::enqueue` advances it and stores the item in one
+  transaction. A crash leaves both or neither, so a counter is never reissued after its bytes were
+  handed out. If another writer takes the counter meanwhile, `enqueue` seals again under the new one
+  (a bounded number of times, then a `ClientError::State`). Purging delivered items never lowers the
+  counter.
+- **Nothing is re-signed at upload.** `flush` sends the stored bytes unchanged, in ascending counter
+  order, with the headers the seal depends on, so a retry resends identical bytes.
+- **What a status means.** `2xx` is delivered. A `401` (the one answer a `window` server gives to a
+  replay, a counter below the window or a bad signature) or any other `4xx` except `408` and `429` marks
+  the item rejected, lists it in `FlushReport::rejected` and is never retried; the flush goes on. A
+  transport error, `408`, `429` or `5xx` stops the flush (`FlushReport::stopped`) and leaves the item
+  pending.
+- **The URL is fixed at enqueue.** The sealed message binds the route, so the item is sent to the URL it
+  was sealed for.
+- **The envelope must sign with the device key**, since its `kid` names the counter the server tracks.
+
+The SQLite store is `cratestack_client_store_sqlite::SqliteStateStore`, which implements
+`OfflineQueueStore` in new tables created on open; it is the same type that keeps the client's
+request journal, and it is separate from the embedded `cratestack-sqlite` backend. Tests:
+`crates/cratestack-client-store-sqlite/tests/offline_queue_store.rs` and `offline_queue_flush.rs` (end
+to end against `CoseEnvelope::server_windowed` with an `InMemoryReplayWindowStore`).
 
 ## The Dart client
 
@@ -1261,8 +1399,8 @@ check**, as in Rust: a response is not refused for its age.
 
 ### Limits
 
-- **`stream()` is never sealed.** (A subscription marked `@frames(unsigned)` is opened signed through `createSealedSubscriptions`, with plain frames.) It bypasses the link chain; a chain-mode stream has no TypeScript
-  opener. Rust's sealer has no chunk-fed `StreamSealer` / `StreamOpener` yet
+- **`stream()` is never sealed.** (A subscription marked `@frames(unsigned)` is opened signed through `createSealedSubscriptions`, with plain frames.) It bypasses the link chain; a chain-mode stream *(unreleased on main (after 0.24.0))* has no TypeScript
+  verifier. Rust's sealer has no chunk-fed `StreamSealer` / `StreamOpener` yet
   ([cratestack#1008](https://github.com/cratestack/cratestack/issues/1008),
   [#1009](https://github.com/cratestack/cratestack/issues/1009)).
 - **No trust-chain verification** (founder list, intermediates, the replica certificate in a
@@ -1702,9 +1840,91 @@ At the deadline the stream ends with a terminal `unavailable` frame, message `st
 - There is no per-principal cap on concurrent signed streams; front the router with `RateLimitLayer::for_subscriptions`.
 - Signed frames are [#1020](https://github.com/cratestack/cratestack/issues/1020), chained frames [#1008](https://github.com/cratestack/cratestack/issues/1008); `@frames(sealed)` and `@frames(chain)` are refused until then.
 
+## Signed streams (chain mode)
+
+::: warning
+**Unreleased on main (after 0.24.0)**, [cratestack#1545](https://github.com/cratestack/cratestack/pull/1545),
+the first slice of [#1008](https://github.com/cratestack/cratestack/issues/1008) (ADR 0006 section 6).
+**This is the server half only. No client verifies the checkpoints yet**: not the Rust client, not
+TypeScript, not Dart ([#1009](https://github.com/cratestack/cratestack/issues/1009) is open). A client
+that asks for a signed stream today must check the chain itself, and one that does not gets items
+that nothing has authenticated.
+:::
+
+A signed request used to have no way to receive a `@stream` answer: it got one buffered, sealed array,
+or a sealed `406`. Chain mode lets it ask for the stream itself.
+
+**Opt in with `Accept`.** A signed request whose `Accept` names
+`application/vnd.cratestack.cose-seq+cbor-seq` (`COSE_SEQ_MEDIA_TYPE`) gets the answer of a `@stream`
+operation, on REST and RPC alike, as the bare cbor-seq items the handler wrote with signed checkpoints
+between them. A request that does not ask is answered exactly as before, and a route that does not
+stream still answers one sealed message. The answer's `Content-Type` is the cose-seq type, and its
+`Cratestack-Payload-Type` is `application/cbor-seq`.
+
+**The chain.** The items are not wrapped, so they stay bare CBOR. The server keeps a running hash and
+signs it now and then:
+
+```text
+h0 = SHA-256(external_aad)        ; the response binding: this request, this status
+hi = SHA-256(h(i-1) || item_i)    ; the item bytes exactly as written
+checkpoint = Tag(48901, COSE_Sign1 over [seq, h_seq])         ; the last one: [seq, h_seq, end]
+```
+
+A checkpoint is signed under the same AAD that seeds the chain, so one taken from another response, or
+from the same request with another status, fails. Tag 48901 is `RPC_STREAM_CHECKPOINT_TAG`; the
+unsigned in-band error stays Tag 48900.
+
+**The terminal checkpoint is mandatory.** The last checkpoint carries `end: true`, or the
+`RpcErrorBody` when the producer failed. A body that ends without it is truncated. In signed mode it
+**replaces** the unsigned `Tag(48900, ..)` sentinel, so a forged error is detectable. A read error,
+half an item, a non-CBOR body, or an item that itself leads with tag 48901 also ends in a signed error
+checkpoint. If signing itself fails the body simply ends, with no terminal checkpoint, which a verifier
+must treat as truncation.
+
+**Cadence.** A checkpoint follows every 64 items, 32 KiB of items or 2 seconds, whichever comes first;
+the time limit covers a slow producer, so the layer asks for one without waiting for the next item.
+
+```rust
+use std::time::Duration;
+
+use cratestack::StreamCadence;
+
+let envelope_layer =
+    cratestack_schema::axum::envelope_layer(envelope, EnvelopeMode::Required, "payments")
+        .stream_checkpoint(StreamCadence {
+            items: 16,
+            bytes: 8 * 1024,
+            interval: Duration::from_secs(1),
+        })
+        .build()?; // a zero limit is refused here
+```
+
+`StreamCadence::default()` is the 64 / 32 KiB / 2 s above. The per-operation override
+(`@stream(checkpoint: 16|64|256)`) is not built.
+
+**What it needs and what it does not do.**
+
+- **Sign1 only.** A Mac0 envelope's holder could forge the chain, which is what a stream's signature
+  is for, so a Mac0 envelope offers no chain sealer and its stream is the sealed `406` as before.
+  `CoseEnvelope::chain_sealer(&binding, cadence)` returns `Ok(None)` for it.
+- **Deterministic and nonce-free.** Ed25519 and a definite-length encoding of the payload make the same
+  stream the same bytes; `seq` belongs to one sealer that `finish` consumes.
+- **A custom `ServerEnvelope`** is unaffected: `stream_sealer` defaults to `None`.
+- **Not covered yet:** the per-op cadence, chain mode for an unsigned request sealed under a
+  `Cratestack-Nonce`, for Mac0 and for subscriptions ([#1020](https://github.com/cratestack/cratestack/issues/1020)),
+  the measured overhead, and verification in any client with the shared 48901 test vectors (#1009).
+
+Tests: `crates/cratestack-cose/tests/chain.rs` and
+`crates/cratestack-axum/src/envelope_layer/tests/chain*.rs` (the happy path, and a tampered, dropped,
+reordered, injected, truncated, wrong-key, forged-error and cross-response item, on REST and RPC).
+The verifier in those tests is written from the ADR's formulas alone; it is not a shipped API.
+
 ## Limits
 
-- **Streams cannot be sealed** until ADR 0006 P1 (`chain` mode). A signed request gets
+- **Streams cannot be sealed** through 0.24.0, and still cannot be *verified* on `main`: chain mode
+  *(unreleased on main (after 0.24.0))* signs a `@stream` answer for a request that asks for it (see
+  [Signed streams](#signed-streams-chain-mode)), but no client checks the checkpoints
+  ([#1009](https://github.com/cratestack/cratestack/issues/1009)). Otherwise a signed request gets
   `Accept` of sealable types only (never a stream), so a `@stream` op answers with one buffered, sealed array; a
   signed subscription is a sealed `406` before its handler runs, **unless** the schema marks it
   `@frames(unsigned)` (since 0.20.4; see [Signed subscriptions](#signed-subscriptions-frames-unsigned)),
@@ -1740,7 +1960,8 @@ At the deadline the stream ends with a terminal `unavailable` frame, message `st
   [cratestack#1151](https://github.com/cratestack/cratestack/issues/1151)) and a TypeScript app
   through [`@cratestack/cbor/cose`](#the-typescript-client) (since 0.19.4,
   [cratestack#1010](https://github.com/cratestack/cratestack/issues/1010)). The Flutter runtime
-  mirror rejects an envelope until P1. TypeScript `stream()` is never sealed, and neither Dart nor
+  mirror seals and opens unary calls *(unreleased on main (after 0.24.0))*, see
+  [the FFI runtime](#the-rust-client); its streams are refused. TypeScript `stream()` is never sealed, and neither Dart nor
   TypeScript verifies a trust chain.
 - **A version 2 server refuses binding version 1** (0.15.0 peers), with no opt-in: upgrade the
   server and its clients together. Any future change to the AAD bumps the version again.

@@ -359,6 +359,44 @@ imports nothing new. The generated `cratestackOpContracts` holds the per-op dige
 
 **Linux arm64 is not supported** *(Since 0.18.0, [cratestack#1281](https://github.com/cratestack/cratestack/pull/1281))*. It is the one target the native codec does not cover, and the pure-Dart `--no-native-cbor` fallback that used to cover it is removed. Everywhere else, the generated client runs the same codec as the server.
 
+### Streaming list-returning procedures
+
+::: warning
+**Unreleased on main (after 0.24.0)**, [cratestack#1544](https://github.com/cratestack/cratestack/pull/1544)
+(refs [#998](https://github.com/cratestack/cratestack/issues/998)). Additive. REST only; the RPC adapter
+already streams.
+:::
+
+Every procedure of a REST package that returns a plain list (`T[]`) gets a `<name>Streamed` sibling
+that returns `Stream<T>`, next to the buffered `<name>`:
+
+```dart
+// buffered, as before: Future<List<Post>>
+final all = await client.procedures.searchPosts(const SearchPostsArgs());
+
+// streamed: each item as its bytes arrive, the body never buffered
+await for (final post in client.procedures.searchPostsStreamed(const SearchPostsArgs())) {
+  render(post);
+}
+```
+
+- **Wire.** `Accept: application/cbor-seq`. The server streams it incrementally for a `@stream` procedure;
+  a plain `T[]` procedure is answered with one buffered array, which the client reads in full and replays
+  item by item (the same API, no latency gain).
+- **Errors.** A mid-stream `Tag(48900)` item ends the stream with `CratestackRestException` (`code`,
+  `message`, `details`), not a decode failure. A non-2xx answer throws the same exception before any item.
+  A body that stops in the middle of an item is a `FormatException`.
+- **Decoder.** It is the RPC runtime's `CborSeqStreamTransformer` and pure-Dart `CratestackCborSeqScanner`;
+  pass `cborSeqDecoder:` to `CratestackHttpAdapter` to plug in another, such as an FFI-backed one. Items
+  decode through the package's own codec.
+- **Only when needed.** The streaming surface (`CratestackHttpAdapter.executeStream`, the client's
+  `executeStream`) is emitted only for a schema with a list-returning procedure. Regenerating any REST
+  package changes its output slightly (the adapter's request builder takes a `stream:` flag).
+- **Not in this slice:** Riverpod stream providers, and model list routes (`GET /<model>`).
+
+See [Dart HTTP transport](./dart-http-transport#streaming) and
+[RPC transport](./rpc-transport#path-1d-dart-rest-client-via-procedure-streamed).
+
 ## Getting started: schema to a running screen
 
 This walkthrough follows `examples/flutter-riverpod/` in the framework repo — a real, checked-in Flutter app that consumes a `--preset riverpod` client with zero hand-written providers, built from the same schema `examples/react-vite-swr` already uses for its TypeScript sibling.

@@ -213,7 +213,7 @@ SSE (`text/event-stream`) is not implemented anywhere in the codebase today — 
 
 ## Consuming streams
 
-The wire side is one paragraph; the interesting question is what a client looks like on the other end of that pipe. CrateStack ships four client paths and you can pick per-app or per-request.
+The wire side is one paragraph; the interesting question is what a client looks like on the other end of that pipe. CrateStack ships several client paths and you can pick per-app or per-request.
 
 ### The wire shape
 
@@ -288,6 +288,56 @@ while let Some(item) = items.recv().await {
   keep only the plain calls. RPC is unchanged: `call_streaming` already streamed list procedures.
 - **Name collision.** A procedure you name `<x>_streamed` next to `<x>` collides with the method generated for
   `<x>`, and nothing guards against it. Rename one of them.
+
+### Path 1c — TypeScript REST client via `<procedure>Stream`
+
+*(unreleased on main (after 0.24.0), [cratestack#1548](https://github.com/cratestack/cratestack/pull/1548), closes [#997](https://github.com/cratestack/cratestack/issues/997))*
+The generated TypeScript REST client gains an `AsyncIterable` beside the buffered method of every
+list-returning procedure (`T[]`, not `Page<T>`), a `@stream` one or a plain list:
+
+```ts
+for await (const item of client.procedures.ticksStream({ count: 100 })) {
+  render(item);
+}
+```
+
+- **Wire.** `Accept: application/cbor-seq`; each item is yielded as soon as its bytes arrive, so the first
+  reaches you before the server has produced the last. Behind it is `CratestackRuntime.stream(method, path,
+  options)`, which shares the boundary scanner with Path 4's `stream()`.
+- **Errors.** A non-2xx answer is a `CratestackHttpError` from the first `next()`; the in-band `Tag(48900)`
+  item is a `CratestackRestStreamError` thrown after the items already yielded; a dropped connection, a
+  truncated item or malformed CBOR is a `CratestackRestTransportError`.
+- **A plain `T[]` procedure** is answered buffered, which the client reads in full and replays item by item:
+  the same API, no latency gain. Mark the procedure `@stream` to get one.
+- **Needs `@cratestack/cbor`**, an optional peer, loaded on first use, because items are CBOR whatever the
+  request's `codec`. See [TypeScript client generation](./typescript-client-generation#streaming-a-list-returning-procedure)
+  for the presets and the name collision (`<x>Stream` beside `<x>`).
+- **Not streamed:** model `list` routes, and signed streams.
+
+### Path 1d — Dart REST client via `<procedure>Streamed`
+
+*(unreleased on main (after 0.24.0), [cratestack#1544](https://github.com/cratestack/cratestack/pull/1544), refs [#998](https://github.com/cratestack/cratestack/issues/998))*
+The generated Dart REST client gives every procedure that returns a plain list (`T[]`) a `<name>Streamed`
+sibling that returns `Stream<T>`:
+
+```dart
+await for (final post in client.procedures.searchPostsStreamed(const SearchPostsArgs())) {
+  render(post);
+}
+```
+
+- **Wire.** `Accept: application/cbor-seq`; each item is yielded as its bytes arrive and the body is never
+  buffered. The buffered `<name>` call is unchanged.
+- **Errors.** A mid-stream `Tag(48900)` item ends the stream with a `CratestackRestException` (`code`,
+  `message`, `details`, read as on any REST error), not a decode failure. A non-2xx answer throws the same
+  exception before any item. A server that answers with one buffered array is read in full and replayed
+  item by item. A body that stops in the middle of an item is a `FormatException`.
+- **Shared decoder.** It reuses the RPC runtime's `CborSeqStreamTransformer` and pure-Dart
+  `CratestackCborSeqScanner`; `CratestackHttpAdapter` takes the same optional `cborSeqDecoder:` hook as
+  `CratestackRpcHttpAdapter`. See [Dart HTTP transport](/guides/dart-http-transport#streaming).
+- **Not in this slice:** Riverpod stream providers, and model list routes (`GET /<model>`). The generated
+  streaming surface (`CratestackHttpAdapter.executeStream`) appears only for a schema with a list-returning
+  procedure.
 
 ### Path 2 — Flutter via callback + frb `StreamSink`
 
@@ -416,6 +466,8 @@ A stream link consumes the `AsyncIterable<RpcStreamFrame>` its `next` hands it a
 |---|---|---|
 | Rust `RpcClient::call_streaming` | `Receiver<Result<O, RpcClientError>>` | Rust server-to-server, Rust CLIs, anything where the consumer is Rust. Bounded mpsc gives backpressure for free. |
 | Rust generated REST client `<procedure>_streamed` *(unreleased on main)* | `ClientStream<O>`, i.e. `Receiver<Result<O, ClientError>>` | Rust consumers of a REST-binding schema. Incremental only for a `@stream` procedure; a plain `T[]` is replayed from a buffered body. |
+| TypeScript generated REST client `<procedure>Stream` *(unreleased on main (after 0.24.0))* | `AsyncIterable<O>` | Browser and Node consumers of a REST-binding schema. Needs the optional `@cratestack/cbor` peer; incremental only for a `@stream` procedure. |
+| Dart generated REST client `<procedure>Streamed` *(unreleased on main (after 0.24.0))* | `Stream<O>` | Dart and Flutter consumers of a REST-binding schema, over any `CratestackHttpTransport`. Incremental only for a `@stream` procedure. |
 | Flutter `FlutterRuntime::rpc_call_streamed` + frb `StreamSink` | `Stream<FlutterChunkWire>` in Dart | Flutter apps that are fine with one HTTP stack (reqwest in Rust); items decode Dart-side. |
 | dio + `CborSeqStreamTransformer` + `FlutterCborSeqDecoder` | `Stream<Uint8List>` in Dart | Flutter apps that want native HTTP visibility, dio interceptors, or Flutter DevTools network inspection. HTTP lives in Dart; only frame-boundary detection lives in Rust. |
 | TypeScript `runtime.stream(...)` + `streamLinks` | `AsyncIterable<O>` in TypeScript | Browser and Node consumers of a `transport rpc` schema — the generated web/Node client, no Rust or Dart toolchain involved. |
