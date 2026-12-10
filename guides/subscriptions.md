@@ -142,7 +142,7 @@ A `db = None` schema that declares a topic has a `Cratestack` that is `Clone` bu
 
 *Since 0.20.4, [cratestack#1378](https://github.com/cratestack/cratestack/issues/1378): the server and the generated Rust, TypeScript and Dart clients.*
 
-A service that requires [signed requests](./signed-transport) cannot stream a subscription to a signed client, because a stream cannot be sealed. (A `@stream` list procedure is different: the Rust client reads it as a [verified chain](./signed-transport#reading-a-signed-stream-from-the-rust-client).) Mark a subscription procedure `@frames(unsigned)` to let it open signed:
+A service that requires [signed requests](./signed-transport) cannot stream a subscription to a signed client unless the frames are signed or marked unsigned. (A `@stream` list procedure is different: the Rust client reads it as a [verified chain](./signed-transport#reading-a-signed-stream-from-the-rust-client).) Mark a subscription procedure `@frames(unsigned)` to let it open signed:
 
 ```text
 subscription procedure roomMessages(args: RoomArgs): RoomEvent
@@ -157,7 +157,9 @@ The generated clients open it signed; a client that holds an envelope never open
 - **TypeScript.** Give the runtime `subscriptions: { seal: createSealedSubscriptions({ cose, contracts }) }`. RPC only: a REST route is a `CoseFailure` `misuse`. An unmarked subscription or a socket pin is a `CratestackSubscriptionError` with code `streams_unsupported`. The sealed `fetch` never follows a redirect, and an unsigned refusal is `unsigned_refusal`, never a server code. A cross-origin browser page needs the server to send `Access-Control-Expose-Headers: Cratestack-Frames`.
 - **Dart.** Opt in with `CratestackSubscriptionOptions(sealsSubscriptions: true)`. The generated client then hands your signing `CratestackHttpTransport` the route and contract in `request.extra` and refuses an answer without the marker (`unsigned_frames_refused`); an unmarked subscription and a socket pin are `streams_unsupported`, and an unsigned refusal is `unsigned_refusal`. Without the opt-in a subscription opens as it always did. It never seals itself.
 
-Each reconnect is a new signed open. A relay can forge the terminal `unavailable` frame, so resubscribe with a jittered backoff. See [Signed subscriptions](./signed-transport#from-the-generated-clients).
+**Signed frames: chain mode** *(unreleased on main (after 0.24.0), [cratestack#1561](https://github.com/cratestack/cratestack/pull/1561))*. A signed open that asks for `Accept: application/vnd.cratestack.cose-seq+cbor-seq` is answered as `application/cbor-seq` whose frames (including the keep-alive `null`) are covered by signed checkpoints, with a mandatory terminal one. It works on REST and RPC, for marked and unmarked subscriptions, needs a Sign1 envelope (Mac0 gets a sealed `406`), and leaves SSE and `@frames(unsigned)` as they are. The Rust client reads an unmarked subscription this way under `Auto` and `CborSeq`; TypeScript and Dart do not yet, and still refuse an unmarked one. See [Signed subscriptions in chain mode](./signed-transport#signed-subscriptions-in-chain-mode).
+
+Each reconnect is a new signed open. A relay can forge the terminal `unavailable` frame of an unsigned-frames stream, so resubscribe with a jittered backoff. See [Signed subscriptions](./signed-transport#from-the-generated-clients).
 
 ## Every replica sees every event
 

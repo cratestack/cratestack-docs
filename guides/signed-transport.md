@@ -32,8 +32,9 @@ exception is a subscription marked `@frames(unsigned)`, whose open is signed and
 plain hints (see [Signed subscriptions](#signed-subscriptions-frames-unsigned)). *(Unreleased on main
 (after 0.24.0).)* The server half of `chain` mode, [Signed streams](#signed-streams-chain-mode), and the
 `window` replay mode for device keys, [Device counters](#device-counters-window-replay-mode), are on
-`main`; so is the Rust client's chain verification, [Reading a signed stream](#reading-a-signed-stream-from-the-rust-client)
-(TypeScript and Dart verify nothing).
+`main`; so are the Rust client's chain verification, [Reading a signed stream](#reading-a-signed-stream-from-the-rust-client),
+the TypeScript client's, [Signed streams from TypeScript](#signed-streams-from-typescript), and
+[signed subscriptions in chain mode](#signed-subscriptions-in-chain-mode) (Dart verifies nothing).
 
 Use it when a TLS terminator, a proxy or a message queue sits between the client and the
 service and must not be able to alter or replay a request: payments, device commands,
@@ -203,7 +204,7 @@ registry.revoke(&kid);
 **Unreleased on main (after 0.24.0)**, [cratestack#1541](https://github.com/cratestack/cratestack/pull/1541),
 the first slice of [#1012](https://github.com/cratestack/cratestack/issues/1012) (ADR 0006 section 8).
 **The generated clients do not fetch the key set or store the pins yet** (#1012 is open: the Rust
-client has no enrolment flow to hook into, TypeScript and Dart follow). Today the pieces exist on
+client has no enrolment flow to hook into, Dart follows). Today the pieces exist on
 both sides, and you join them in your own code.
 :::
 
@@ -299,6 +300,37 @@ key set is only a carrier for key bytes. A response signed by a published key th
 Ed25519 test key). The Rust test recomputes every entry from its key material, and the TypeScript conformance suite
 and the Dart vector body assert that a thumbprint equals the vector's and the `kid` is its first 8 bytes. TypeScript
 and Dart bind the Rust `cratestack-cose`, so they have no thumbprint code of their own.
+
+### Pinning from the TypeScript client
+
+*(Unreleased on main (after 0.24.0), [cratestack#1559](https://github.com/cratestack/cratestack/pull/1559), refs [#1010](https://github.com/cratestack/cratestack/issues/1010).)*
+`pinnedServerKeys(keyset, pins)` from `@cratestack/cbor/cose` (and the `/cose` subpaths of
+`@cratestack/cbor-web` and `@cratestack/cbor-node`) is the TypeScript counterpart of `pin_server_keys`. It is
+`async`, and it is `PinnedVerifierResolver` through WASM or the napi addon: there is no thumbprint code in
+TypeScript. It narrows a COSE_KeySet you fetched yourself to the keys whose RFC 9679 thumbprint was pinned at
+enrolment, in the shape `createCoseClient` takes as `serverKeys`.
+
+```ts
+import { createCoseClient, pinnedServerKeys } from "@cratestack/cbor/cose";
+
+const response = await fetch(`${origin}/.well-known/cratestack/cose-keys`);
+const keyset = new Uint8Array(await response.arrayBuffer());
+const cose = await createCoseClient({
+  signer: { type: "ed25519-seed", seed },
+  // `pins` are the enrolment response's `serverKeys`: unpadded base64url thumbprints.
+  serverKeys: await pinnedServerKeys(keyset, pins),
+  audience: "payments",
+});
+```
+
+- **The trust rule is the Rust client's.** A key in the set that was not pinned is not returned, however well it
+  verifies. A malformed set or pin, and a set in which none of the keys is pinned, throw `CoseFailure` with code
+  `misuse`.
+- **Nothing fetches for you.** Unlike `fetch_pinned_server_keys`, `pinnedServerKeys` takes the bytes: the request,
+  the media type and size checks, and refusing a redirect are yours. Keep the answer small (the Rust fetch accepts
+  at most 16 KiB) and do not follow a redirect to another origin.
+- **Nothing stores the pins.** No generated TypeScript client reads the enrolment response or keeps the pins
+  ([#1012](https://github.com/cratestack/cratestack/issues/1012) stays open for it and for Dart).
 
 ## Sign1 devices and Mac0 services on one router
 
@@ -1377,7 +1409,8 @@ fixed message, never your error text.
 | Transport | Wire it with |
 |---|---|
 | RPC | `createSealedLink({ cose, contracts: OP_CONTRACTS })` in the runtime's `links` array. Seals unary and `/rpc/batch` calls; a sealed batch is CBOR both ways |
-| REST | `createSealedFetch({ cose, contracts: OP_CONTRACTS, basePath })` as the runtime's `fetch` option. The route template and path parameters come from matching the URL against the keys of `OP_CONTRACTS` |
+| REST | `createSealedFetch({ cose, contracts: OP_CONTRACTS, basePath })` as the runtime's `fetch` option. The route template and path parameters come from matching the URL against the keys of `OP_CONTRACTS`. A `POST` that asks for `application/cbor-seq` is sealed as a chain stream *(unreleased on main (after 0.24.0))* |
+| RPC `stream()` *(unreleased on main (after 0.24.0))* | `createSealedStreamLink({ cose, contracts: OP_CONTRACTS })` in the runtime's `streamLinks` array. Seals the call and verifies the chain; see [Signed streams from TypeScript](#signed-streams-from-typescript) |
 | RPC subscriptions *(since 0.20.4)* | `createSealedSubscriptions({ cose, contracts: OP_CONTRACTS })` as the runtime's `subscriptions.seal`, for subscriptions marked `@frames(unsigned)`; see [From the TypeScript client](#from-the-typescript-client). REST is a `misuse` |
 
 ```ts
@@ -1461,12 +1494,85 @@ sealed (`SealRequired`). `serverKeys` is the static trust root, the same as
 the Rust client. A response is bound to the request it answers, but **there is no response-expiry
 check**, as in Rust: a response is not refused for its age.
 
+
+### Signed streams from TypeScript
+
+*(Unreleased on main (after 0.24.0), [cratestack#1559](https://github.com/cratestack/cratestack/pull/1559), refs [#1010](https://github.com/cratestack/cratestack/issues/1010), ADR 0006 sections 6, 8 and 11.)*
+The TypeScript client verifies [chain mode](#signed-streams-chain-mode) with a Sign1 client. The verifier is
+`ChainVerifier` through WASM or the napi addon, so there is no hash or signature logic in TypeScript. Framing
+stays TypeScript's: the cbor-seq boundary scanner, as the ADR says.
+
+**The easy way: a link or `fetch`.**
+
+```ts
+import { createCoseClient, createSealedStreamLink } from "@cratestack/cbor/cose";
+
+const runtime = new CratestackRpcRuntime(origin, {
+  links: [createSealedLink({ cose, contracts: OP_CONTRACTS })],
+  streamLinks: [createSealedStreamLink({ cose, contracts: OP_CONTRACTS })],
+});
+for await (const tick of runtime.stream<Tick>("procedure.ticks", { count: 100 })) { /* verified */ }
+```
+
+- **`createSealedStreamLink({ cose, contracts, requireSealed? })`** is an `RpcStreamLink`. It seals a generated RPC
+  client's `stream()` under the op id, asks for `application/vnd.cratestack.cose-seq+cbor-seq`, and hands the
+  reader the plain `application/cbor-seq` stream the unsigned path would have produced. `requireSealed` and an op
+  with no contract behave as for `createSealedLink`.
+- **`createSealedFetch` (REST) and `sealedFetch`** do the same for a `POST` whose `Accept` asks for
+  `application/cbor-seq`. **Behaviour change:** `createSealedFetch` used to throw `CoseFailure` `misuse` for any
+  call that asked for `application/cbor-seq`; it now seals it as a chain stream. A `text/event-stream` call still
+  throws `misuse`, and a `GET` still cannot be sealed ([#1407](https://github.com/cratestack/cratestack/issues/1407)).
+- **Sign1 only.** A Mac0 client throws `misuse` before anything is sent (a Mac0 holder could forge a chain).
+
+**What the reader gets.**
+
+- **Items are released only after a covering checkpoint verified.** This is the Rust client's `Verified`
+  consumption; TypeScript has no `Optimistic` mode. An item is at most one checkpoint interval late (64 items,
+  32 KiB or 2 s by server default).
+- **A failed producer** ends the stream with the `Tag(48900)` sentinel, carrying the error body the terminal
+  checkpoint signed, after the items it covers.
+- **A cap.** A stream that holds more than 16 MiB of items that no checkpoint covers is refused, as the Rust
+  client does.
+- **A stream that does not verify errors the body with `CoseFailure` `rejected`** (at the `fetch` boundary, with no detail): a tampered,
+  dropped, reordered, injected or spliced item, a checkpoint of another response, status or key, data after the
+  terminal checkpoint, and an unsigned `Tag(48900)` item. The items since the last checkpoint are never
+  delivered. A body that is cut short, inside an item or before the terminal checkpoint, rejects the same way and
+  never ends as a success.
+- **An unsigned stream answer is never believed.** An answer that is `ok` but is not the signed stream (a proxy
+  stripped the signing) rejects, and a repeated `Content-Type` is not the stream asked for.
+
+**The pieces, for a transport of your own.** `client.openStream(binding, sealedRequest, status,
+responsePayloadType)` returns a `CoseStreamOpener`; `CoseChunkFeeder` (from `@cratestack/cbor/cose`, defined in
+`@cratestack/ts-types`) wraps one and takes the chunks a `fetch` body hands over.
+
+```ts
+const feeder = new CoseChunkFeeder(cose.openStream(binding, sealed, response.status, payloadType));
+for await (const chunk of body) {
+  for (const { item, event } of feeder.feed(chunk)) {
+    // event.kind: "item" (hashed, not yet authentic), "covers" (the first `covered` items are authentic),
+    // or "end" (terminal checkpoint verified; `failed` is the signed error body of a producer that failed).
+  }
+}
+feeder.finish(); // throws CoseFailure `rejected` unless the terminal checkpoint verified
+```
+
+`CoseStreamOpener.frame(item)` and `finish()` throw `CoseFailure` `rejected` for every refusal, and the opener
+takes nothing after the first. **You** must hold items back until a `covers` or `end` event; the opener does not
+buffer them.
+
+Tests: `packages/cratestack-cbor/tests/sealed-chain.test.ts`, and the shared vectors
+`crates/cratestack-cose/tests/vectors/chain.json` (two signed streams and fourteen refusals) and `keyset.json`,
+which the Rust, napi, WASM and both TypeScript conformance suites check. The `cose` WASM artifact of
+`@cratestack/cbor-web` grows by about 64 KB raw and 13.5 KB gzipped; the codec artifact is unchanged.
+
 ### Limits
 
-- **`stream()` is never sealed.** (A subscription marked `@frames(unsigned)` is opened signed through `createSealedSubscriptions`, with plain frames.) It bypasses the link chain; a chain-mode stream *(unreleased on main (after 0.24.0))* has no TypeScript
-  verifier: the framer recognises tag 48901 and refuses it (`classifyCborSeqFrame`,
-  `RPC_STREAM_CHECKPOINT_TAG`, `classifyCborSeqItem`), and chain verification lives in Rust only (ADR 0006 section 11). The
-  Rust client verifies it ([Reading a signed stream](#reading-a-signed-stream-from-the-rust-client)).
+- **`stream()` is sealed only through `createSealedStreamLink`.** *(Unreleased on main (after 0.24.0).)* A
+  plain `stream()` bypasses the `links` chain, as `rpc-transport` says, and is not sealed; add the stream link and it
+  is, in chain mode ([Signed streams from TypeScript](#signed-streams-from-typescript)). Through 0.24.0 no
+  TypeScript call was a sealed stream. A subscription marked `@frames(unsigned)` is opened signed through
+  `createSealedSubscriptions`, with plain frames. An **unmarked** subscription is still refused by the TypeScript
+  client: it does not read a subscription chain yet ([Signed subscriptions in chain mode](#signed-subscriptions-in-chain-mode)).
 - **No trust-chain verification** (founder list, intermediates, the replica certificate in a
   reply): `serverKeys` is the whole trust root. This waits on the Rust side too.
 - **`prepare` / `executePrepared` and sealing links.** RPC custom unary links, a sealing link
@@ -1902,7 +2008,7 @@ At the deadline the stream ends with a terminal `unavailable` frame, message `st
 - A forged `unavailable` frame (a relay can send one) can make a client resubscribe in a loop: use a jittered backoff.
 - Refusal detail is lost once sealed: a client sees the status and the sealed body, not a plain message.
 - There is no per-principal cap on concurrent signed streams; front the router with `RateLimitLayer::for_subscriptions`.
-- Signed frames are [#1020](https://github.com/cratestack/cratestack/issues/1020), chained frames [#1008](https://github.com/cratestack/cratestack/issues/1008); `@frames(sealed)` and `@frames(chain)` are refused until then.
+- The frames of a marked subscription stay unsigned. A client that asks for a chain gets signed frames instead (*unreleased on main (after 0.24.0)*, see [Signed subscriptions in chain mode](#signed-subscriptions-in-chain-mode)); `@frames(sealed)` and `@frames(chain)` are still refused, because chain mode is the client's opt-in through `Accept` and needs no schema syntax.
 
 ## Signed streams (chain mode)
 
@@ -1912,10 +2018,11 @@ the first slice of [#1008](https://github.com/cratestack/cratestack/issues/1008)
 This section is the server half. **The Rust client verifies the checkpoints**
 ([cratestack#1553](https://github.com/cratestack/cratestack/pull/1553), refs
 [#1009](https://github.com/cratestack/cratestack/issues/1009); see
-[Reading a signed stream](#reading-a-signed-stream-from-the-rust-client)). TypeScript and Dart do not,
-by design (ADR 0006 section 11): they only recognise tag 48901 and refuse it. A client of your own
-that asks for a signed stream must check the chain itself, and one that does not gets items that
-nothing has authenticated.
+[Reading a signed stream](#reading-a-signed-stream-from-the-rust-client)), and so does **TypeScript**
+([cratestack#1559](https://github.com/cratestack/cratestack/pull/1559), see
+[Signed streams from TypeScript](#signed-streams-from-typescript)). Dart does not (ADR 0006 section 11): it
+only recognises tag 48901 and refuses it. A client of your own that asks for a signed stream must check the
+chain itself, and one that does not gets items that nothing has authenticated.
 :::
 
 A signed request used to have no way to receive a `@stream` answer: it got one buffered, sealed array,
@@ -1979,15 +2086,55 @@ let envelope_layer =
   stream the same bytes; `seq` belongs to one sealer that `finish` consumes.
 - **A custom `ServerEnvelope`** is unaffected: `stream_sealer` defaults to `None`.
 - **Not covered yet:** the per-op cadence (`@stream(checkpoint: ..)`, refused by the parser until it exists), chain mode for an unsigned request sealed under a
-  `Cratestack-Nonce`, for Mac0 and for subscriptions ([#1020](https://github.com/cratestack/cratestack/issues/1020)),
-  the measured overhead, and chain verification in TypeScript and Dart (only the Rust client verifies; the shared
-`conformance/cbor-seq/*48901*` vectors pin how every framer classifies a checkpoint).
+  `Cratestack-Nonce` and for Mac0, the measured overhead, and chain verification in Dart (the Rust and TypeScript clients
+  verify; the shared `conformance/cbor-seq/*48901*` vectors pin how every framer classifies a checkpoint).
+  Subscriptions are covered: see [Signed subscriptions in chain mode](#signed-subscriptions-in-chain-mode).
 
 Tests: `crates/cratestack-cose/tests/chain.rs` and
 `crates/cratestack-axum/src/envelope_layer/tests/chain*.rs` (the happy path, and a tampered, dropped,
 reordered, injected, truncated, wrong-key, forged-error and cross-response item, on REST and RPC).
 The verifier in those tests is written from the ADR's formulas alone; the shipped verifier is
 `CoseEnvelope::chain_verifier`, below.
+
+### Signed subscriptions in chain mode
+
+*(Unreleased on main (after 0.24.0), [cratestack#1561](https://github.com/cratestack/cratestack/pull/1561), refs [#1020](https://github.com/cratestack/cratestack/issues/1020), ADR 0006 section 6.)*
+A subscription can be signed frame by frame. The server and the Rust client are built; **the TypeScript and Dart
+clients still refuse an unmarked subscription over the signed transport** and follow later.
+
+**Opt in with `Accept`, as for a `@stream`.** A signed open (`POST /rpc/subscribe/{op_id}` on RPC, the
+sealed `GET` on REST) whose `Accept` names `application/vnd.cratestack.cose-seq+cbor-seq` is answered as
+`application/cbor-seq`, and the frames (`ready`, `next`, `err`, `end` and the 15 s keep-alive `null`) are the
+chain's items: bare, covered by `Tag(48901)` checkpoints, with a mandatory terminal checkpoint, under the open's
+response binding. No schema syntax is added; `@frames(chain)` stays reserved.
+
+- **It works for both kinds.** A subscription marked `@frames(unsigned)` and one that is not are both served in
+  chain mode when asked. The unmarked one used to be a sealed `406`.
+- **Unchanged:** a signed open that does not ask for a chain behaves as [above](#signed-subscriptions-frames-unsigned)
+  (a marked subscription streams unsigned frames, an unmarked one is a sealed `406`), SSE stays unsigned, and the
+  signed-stream lifetime (`max_signed_stream_life`) and the principal mapping apply as for an unsigned-frames open.
+- **Sign1 only.** A Mac0 envelope gets the sealed `406`, as for a `@stream`.
+- **Checkpoints are time-based.** A subscription can be idle, so the 2 s interval of `StreamCadence` is what keeps it
+  verifiable. The chain arms the interval when an item is sealed without a checkpoint and checkpoints when it
+  passes with no item arriving, so keep-alives, which are chain items, are covered while a subscription is quiet.
+  The `ready` frame is checkpointed **at once**, so a client's open does not wait out the interval.
+
+**From the Rust client.** With an envelope that can sign a chain (Sign1 and the CBOR codec), `Auto` and `CborSeq`
+read an **unmarked** subscription as a chain, verified incrementally and released per
+[`StreamConsumption`](#reading-a-signed-stream-from-the-rust-client) (`Verified` by default). A subscription marked
+`@frames(unsigned)` keeps its documented unsigned frames. `Sse` pinned on an unmarked subscription, a WebSocket or
+WebTransport pin, REST on `wasm32`, and a Mac0 or JSON-codec client are still
+`EnvelopeError::StreamsUnsupported`, with nothing sent.
+
+The subscription ends only when the terminal checkpoint verified. A cut right after an `end` frame is
+`EnvelopeError::StreamIncomplete`, a broken chain is `EnvelopeError::Unverified`, and a downgrade to plain
+`application/cbor-seq` is `EnvelopeError::Unsigned`.
+
+Tests: `crates/cratestack-axum/src/envelope_layer/tests/signed_subscription_chain.rs` and
+`signed_subscription_chain_attacks.rs` (the happy path, `ready` checkpointed at once, an idle subscription
+checkpointed by the clock, tamper, drop, reorder, inject, truncation at every cut, a replay under another request,
+Mac0), and `crates/cratestack-api/tests/cose_client_stream_support/chain_cases.rs` (the generated Rust client on REST
+and RPC, both consumption modes).
 
 ### Resuming a signed stream
 
@@ -2159,21 +2306,23 @@ framed item by its leading tag (`Item`, `Error` for 48900, `Checkpoint` for 4890
 leads with tag 18 and stays an item), and `CborSeqChunkDecoder::feed_frames` returns the classified
 frames.
 
-**Not covered.** TypeScript and Dart verify no chain and ask for no signed stream: the TypeScript
-framers expose `classifyCborSeqFrame` and `RPC_STREAM_CHECKPOINT_TAG`, `classifyCborSeqItem` refuses a checkpoint, and the
-Dart HTTP adapter refuses one. The Flutter FFI decoder does not return classified frames yet, subscriptions and the runtime
-`execute_streamed` path still refuse an envelope, and wasm/napi exports of the verifier are a later ticket.
+**Not covered.** Dart verifies no chain and asks for no signed stream: the Dart HTTP adapter refuses a checkpoint.
+TypeScript verifies one now ([Signed streams from TypeScript](#signed-streams-from-typescript)), over the WASM and napi
+exports of the verifier. The Flutter FFI decoder frames and classifies but does not verify, and the runtime
+`execute_streamed` path still refuses an envelope. A subscription is read as a chain by the Rust client
+([Signed subscriptions in chain mode](#signed-subscriptions-in-chain-mode)).
 
 ## Limits
 
 - **Streams cannot be sealed** through 0.24.0. On `main` chain mode *(unreleased on main (after 0.24.0))*
   signs a `@stream` answer for a request that asks for it (see [Signed streams](#signed-streams-chain-mode)),
   and the Rust client verifies the checkpoints ([Reading a signed stream](#reading-a-signed-stream-from-the-rust-client));
-  TypeScript and Dart do not ([#1009](https://github.com/cratestack/cratestack/issues/1009) stays open for them and the Flutter FFI decoder). Otherwise a signed request gets
+  so does TypeScript ([Signed streams from TypeScript](#signed-streams-from-typescript)); Dart does not ([#1009](https://github.com/cratestack/cratestack/issues/1009) stays open for it and the Flutter FFI decoder). Otherwise a signed request gets
   `Accept` of sealable types only (never a stream), so a `@stream` op answers with one buffered, sealed array; a
   signed subscription is a sealed `406` before its handler runs, **unless** the schema marks it
   `@frames(unsigned)` (since 0.20.4; see [Signed subscriptions](#signed-subscriptions-frames-unsigned)),
-  which the generated clients open signed. Otherwise only an unsigned request under `Optional` streams (plain), so give such subscriptions
+  which the generated clients open signed, **or** the open asks for a chain *(unreleased on main (after 0.24.0))*
+  ([Signed subscriptions in chain mode](#signed-subscriptions-in-chain-mode)). Otherwise only an unsigned request under `Optional` streams (plain), so give such subscriptions
   `Optional` or `Off` in the policy.
 - **Responses are re-buffered** to be sealed, up to `MAX_RESPONSE_REBUFFER_BYTES` (8 MiB);
   a longer one becomes a sealed `500`. *(Unreleased on main, [cratestack#1527](https://github.com/cratestack/cratestack/pull/1527).)*
@@ -2197,7 +2346,8 @@ Dart HTTP adapter refuses one. The Flutter FFI decoder does not return classifie
 - **Clients do not fetch the server's key set yet.** The key set is published and the pins are
   carried in the enrolment response *(unreleased on main (after 0.24.0))*, but no generated client
   fetches the set or stores the pins ([#1012](https://github.com/cratestack/cratestack/issues/1012)
-  is open); see
+  is open); the Rust client has `fetch_pinned_server_keys` and TypeScript has `pinnedServerKeys` for
+  code of your own; see
   [Publishing the server's keys and pinning them](#publishing-the-servers-keys-and-pinning-them).
 - **The generated clients carry no signing code of their own.** ADR 0006 §11 has Dart and
   TypeScript use the Rust implementation rather than a second one, so a Dart or Flutter app seals
@@ -2206,7 +2356,7 @@ Dart HTTP adapter refuses one. The Flutter FFI decoder does not return classifie
   through [`@cratestack/cbor/cose`](#the-typescript-client) (since 0.19.4,
   [cratestack#1010](https://github.com/cratestack/cratestack/issues/1010)). The Flutter runtime
   mirror seals and opens unary calls *(unreleased on main (after 0.24.0))*, see
-  [the FFI runtime](#the-rust-client); its streams are refused. TypeScript `stream()` is never sealed, and neither Dart nor
+  [the FFI runtime](#the-rust-client); its streams are refused. TypeScript seals `stream()` through `createSealedStreamLink`, and neither Dart nor
   TypeScript verifies a trust chain.
 - **A version 2 server refuses binding version 1** (0.15.0 peers), with no opt-in: upgrade the
   server and its clients together. Any future change to the AAD bumps the version again.
