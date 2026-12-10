@@ -144,6 +144,20 @@ Exit code `0`. Two things happened:
    generated "create everything" migration against tables baseline already accounted for. See
    [Migrations](./../guides/migrations) for what that table and that runner do more generally.
 
+::: info Unreleased: the baseline row is never "ahead"
+*(unreleased on main, [cratestack#1519](https://github.com/cratestack/cratestack/pull/1519))*
+The row this command records has an id ending in `_baseline` (`<timestamp>_baseline`) and a
+description starting `baseline:`, and no migration file ships it. The migration runner
+recognises it with `is_baseline_row(id, description)`: it counts as the baseline marker only
+when **both** match, `status` leaves it out, and it is never `MigrationStatus::Ahead`, so
+`apply_pending` with only post-baseline migrations still works on a baselined database. A row
+whose id ends in `_baseline` but whose description does not start `baseline:` is not exempt
+and is still refused with `migration_database_ahead`. The command itself builds the id with
+`baseline_migration_id(timestamp)`; `BASELINE_ID_SUFFIX` and `BASELINE_DESCRIPTION_PREFIX` are
+public constants in `cratestack_sqlx`. See
+[Migrations](../guides/migrations#a-database-ahead-of-the-binary).
+:::
+
 ## Refusing a second baseline
 
 Running the exact same command again, against the same `--out-dir`, refuses outright:
