@@ -75,6 +75,11 @@ statement script with a broken second statement leaves zero artefacts —
 the first `CREATE TABLE` rolls back with the failed `CREATE INDEX`, and
 `cratestack_migrations` does **not** record the partial attempt.
 
+## Integer widths
+
+*(unreleased on main, after 0.24.0, [cratestack#1579](https://github.com/cratestack/cratestack/pull/1579))*
+A plain `Int` is written as `BIGINT`. `Int @db.SmallInt` is written as `SMALLINT` and `Int @db.Integer` as `INTEGER`, so a model can bind to an existing narrow column without altering it. Narrowing an existing `BIGINT` column to one of them is a forward-only (destructive) migration. See [16- and 32-bit `Int`](../reference/scalars#16-and-32-bit-int).
+
 ## Checksum drift
 
 Each migration's checksum is `SHA-256(id || \0 || description || \0 || up)`.
