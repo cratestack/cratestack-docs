@@ -223,7 +223,9 @@ procedure ticks(args: TickerArgs): Tick[]
 
 `@stream(resumable)` *(unreleased on main, after 0.24.0, [cratestack#1556](https://github.com/cratestack/cratestack/pull/1556))*
 is the same stream plus a promise that the producer can restart from a cursor, so a **signed** stream can be resumed with
-the `Cratestack-Resume` header. It changes nothing for an unsigned stream, and nothing yet in the generated clients; see
+the `Cratestack-Resume` header. It changes nothing for an unsigned stream and no generated client signature. *(Unreleased on main (after 0.24.0), [cratestack#1563](https://github.com/cratestack/cratestack/pull/1563).)* Its
+`ProcedureRegistry` method takes `resume: Option<ResumeFrom>` and the trait requires a `<name>_cursor(&Item)`, and the Rust
+client resumes with `ResumeTracker` and `resuming(token)`; TypeScript and Dart do not send the header yet. See
 [Resuming a signed stream](./signed-transport#resuming-a-signed-stream) for what is built and what is not.
 
 SSE (`text/event-stream`) is not implemented anywhere in the codebase today — it exists only as a forward-looking note in the RPC transport design doc, not as shipped behavior.
@@ -616,7 +618,7 @@ Schemas can't switch styles without migrating clients, so pick deliberately. If 
 
 `model.<X>.subscribe` and `subscription procedure` ops are served on `/rpc/subscribe/{op_id}` (SSE, or, with `Accept: application/cbor-seq`, a CBOR sequence of frames *(since 0.20.3, [cratestack#1001](https://github.com/cratestack/cratestack/issues/1001))*), and, with their extensions, over a WebSocket at `/rpc/ws` and over WebTransport. *(Since 0.18.0.)* See [Subscriptions](./subscriptions) for the delivery contract, the per-event read policy, the bindings and the clients.
 
-A `subscription procedure` marked `@frames(unsigned)` *(since 0.20.4, [cratestack#1378](https://github.com/cratestack/cratestack/issues/1378))* may be opened with a [signed request](./signed-transport#signed-subscriptions-frames-unsigned) (`POST /rpc/subscribe/{op_id}` carries the sealed message); its frames are plain hints. The generated Rust, TypeScript and Dart clients open it signed *(since 0.20.4)*; see [From the generated clients](./signed-transport#from-the-generated-clients). *(Unreleased on main (after 0.24.0), [cratestack#1561](https://github.com/cratestack/cratestack/pull/1561).)* A signed open that asks for `Accept: application/vnd.cratestack.cose-seq+cbor-seq` gets chain-signed frames, marked or not; see [Signed subscriptions in chain mode](./signed-transport#signed-subscriptions-in-chain-mode).
+A `subscription procedure` marked `@frames(unsigned)` *(since 0.20.4, [cratestack#1378](https://github.com/cratestack/cratestack/issues/1378))* may be opened with a [signed request](./signed-transport#signed-subscriptions-frames-unsigned) (`POST /rpc/subscribe/{op_id}` carries the sealed message); its frames are plain hints. The generated Rust, TypeScript and Dart clients open it signed *(since 0.20.4)*; see [From the generated clients](./signed-transport#from-the-generated-clients). *(Unreleased on main (after 0.24.0), [cratestack#1561](https://github.com/cratestack/cratestack/pull/1561).)* A signed open that asks for `Accept: application/vnd.cratestack.cose-seq+cbor-seq` gets chain-signed frames, marked or not; see [Signed subscriptions in chain mode](./signed-transport#signed-subscriptions-in-chain-mode). *(Unreleased on main (after 0.24.0), [cratestack#1562](https://github.com/cratestack/cratestack/pull/1562).)* The generated TypeScript client reads an unmarked subscription as that verified chain over RPC when its sealer has `chainFetchFor` (`createSealedSubscriptions` does); the Rust client does too, and Dart does not yet.
 
 ## Read Next
 

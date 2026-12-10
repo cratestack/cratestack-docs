@@ -1571,8 +1571,9 @@ which the Rust, napi, WASM and both TypeScript conformance suites check. The `co
   plain `stream()` bypasses the `links` chain, as `rpc-transport` says, and is not sealed; add the stream link and it
   is, in chain mode ([Signed streams from TypeScript](#signed-streams-from-typescript)). Through 0.24.0 no
   TypeScript call was a sealed stream. A subscription marked `@frames(unsigned)` is opened signed through
-  `createSealedSubscriptions`, with plain frames. An **unmarked** subscription is still refused by the TypeScript
-  client: it does not read a subscription chain yet ([Signed subscriptions in chain mode](#signed-subscriptions-in-chain-mode)).
+  `createSealedSubscriptions`, with plain frames. Through 0.24.0 an **unmarked**
+  subscription was refused by the TypeScript client; *(unreleased on main (after 0.24.0))* it is read as a verified chain over RPC
+  ([Signed subscriptions in chain mode](#signed-subscriptions-in-chain-mode)), and a REST route is still refused.
 - **No trust-chain verification** (founder list, intermediates, the replica certificate in a
   reply): `serverKeys` is the whole trust root. This waits on the Rust side too.
 - **`prepare` / `executePrepared` and sealing links.** RPC custom unary links, a sealing link
@@ -1979,7 +1980,7 @@ for await (const message of client.procedures.roomMessages({ args: { roomId } })
 }
 ```
 
-It is **RPC only**: the open is a `POST` of the input's CBOR, and a REST route throws `CoseFailure` with code `misuse` before any `fetch`, because `fetch` refuses a body on a `GET` ([cratestack#1407](https://github.com/cratestack/cratestack/issues/1407)). It never opens in plain: an op with no contract in `OP_CONTRACTS`, or one `cose` declines, throws `SealRequired`. With a sealer set, `transport: "auto"` picks `"cbor-seq"`, `"sse"` is honoured, and an unmarked subscription or a socket pin (`"websocket"`, `"webtransport"`) throws a `CratestackSubscriptionError` with code `streams_unsupported`, with nothing sent. The sealer checks the answer as the Rust client does: a missing or repeated marker, a marker other than `unsigned`, or another `Content-Type` than the stream type asked for throws `UnsignedFramesRefused` (a `CoseFailure`, code `rejected`). A sealed refusal is opened and reaches you as the `CratestackSubscriptionError` it carries (its real `code`, its real status). An **unsigned** non-`2xx` (a status any hop can forge) comes back as a `CratestackSubscriptionError` with code `unsigned_refusal` and its status, and its body is never read, so it can never pass for a server error code. The sealed `fetch` is sent with `redirect: "error"`, and an answer that is `redirected` anyway is refused as a `CoseFailure` with code `rejected`: a hop never gets a signed open. `createSealedFetch` (REST) refuses a call whose `Accept` names `text/event-stream` with a `misuse`, before any `fetch`: it never sealed one correctly. (Through 0.24.0 it refused `application/cbor-seq` too; *unreleased on main (after 0.24.0)* it seals that as a [chain stream](#signed-streams-from-typescript).)
+It is **RPC only**: the open is a `POST` of the input's CBOR, and a REST route throws `CoseFailure` with code `misuse` before any `fetch`, because `fetch` refuses a body on a `GET` ([cratestack#1407](https://github.com/cratestack/cratestack/issues/1407)). It never opens in plain: an op with no contract in `OP_CONTRACTS`, or one `cose` declines, throws `SealRequired`. With a sealer set, `transport: "auto"` picks `"cbor-seq"`, `"sse"` is honoured for a marked subscription, and a socket pin (`"websocket"`, `"webtransport"`) throws a `CratestackSubscriptionError` with code `streams_unsupported`, with nothing sent. An **unmarked** subscription throws it too through 0.24.0; *unreleased on main (after 0.24.0)* the sealer opens it as a [verified chain](#signed-subscriptions-in-chain-mode) on `"auto"` and `"cbor-seq"`, and only an `"sse"` pin or a sealer without `chainFetchFor` is still `streams_unsupported`. The sealer checks the answer as the Rust client does: a missing or repeated marker, a marker other than `unsigned`, or another `Content-Type` than the stream type asked for throws `UnsignedFramesRefused` (a `CoseFailure`, code `rejected`). A sealed refusal is opened and reaches you as the `CratestackSubscriptionError` it carries (its real `code`, its real status). An **unsigned** non-`2xx` (a status any hop can forge) comes back as a `CratestackSubscriptionError` with code `unsigned_refusal` and its status, and its body is never read, so it can never pass for a server error code. The sealed `fetch` is sent with `redirect: "error"`, and an answer that is `redirected` anyway is refused as a `CoseFailure` with code `rejected`: a hop never gets a signed open. `createSealedFetch` (REST) refuses a call whose `Accept` names `text/event-stream` with a `misuse`, before any `fetch`: it never sealed one correctly. (Through 0.24.0 it refused `application/cbor-seq` too; *unreleased on main (after 0.24.0)* it seals that as a [chain stream](#signed-streams-from-typescript).)
 
 **A cross-origin browser client needs `Access-Control-Expose-Headers: Cratestack-Frames`.** `Cratestack-Frames` is not a CORS-safelisted response header, so `fetch` hides it from a page on another origin unless the server exposes it, and without it every sealed open fails closed with `UnsignedFramesRefused`. CrateStack has no CORS layer of its own (the envelope layer only passes a bodiless `OPTIONS` preflight through), so the app's own CORS layer must add it; with `tower-http` that is `CorsLayer::new().expose_headers([HeaderName::from_static("cratestack-frames")])`. A same-origin page, a native Rust client and a Dart client need nothing.
 
@@ -2004,7 +2005,7 @@ At the deadline the stream ends with a terminal `unavailable` frame, message `st
 
 ### What it does not do
 
-- A browser cannot open one over REST (`GET` with a body), and the TypeScript sealer is RPC only. A REST `POST` open is deferred.
+- A browser cannot open one over REST (`GET` with a body), and the TypeScript sealer is RPC only, for a chain too. A REST `POST` open is deferred.
 - A forged `unavailable` frame (a relay can send one) can make a client resubscribe in a loop: use a jittered backoff.
 - Refusal detail is lost once sealed: a client sees the status and the sealed body, not a plain message.
 - There is no per-principal cap on concurrent signed streams; front the router with `RateLimitLayer::for_subscriptions`.
@@ -2099,8 +2100,9 @@ The verifier in those tests is written from the ADR's formulas alone; the shippe
 ### Signed subscriptions in chain mode
 
 *(Unreleased on main (after 0.24.0), [cratestack#1561](https://github.com/cratestack/cratestack/pull/1561), refs [#1020](https://github.com/cratestack/cratestack/issues/1020), ADR 0006 section 6.)*
-A subscription can be signed frame by frame. The server and the Rust client are built; **the TypeScript and Dart
-clients still refuse an unmarked subscription over the signed transport** and follow later.
+A subscription can be signed frame by frame. The server, the Rust client and the TypeScript client (RPC only) are built;
+**the Dart client still refuses an unmarked subscription over the signed transport** and follows later
+([#1020](https://github.com/cratestack/cratestack/issues/1020) stays open for it).
 
 **Opt in with `Accept`, as for a `@stream`.** A signed open (`POST /rpc/subscribe/{op_id}` on RPC, the
 sealed `GET` on REST) whose `Accept` names `application/vnd.cratestack.cose-seq+cbor-seq` is answered as
@@ -2130,20 +2132,55 @@ The subscription ends only when the terminal checkpoint verified. A cut right af
 `EnvelopeError::StreamIncomplete`, a broken chain is `EnvelopeError::Unverified`, and a downgrade to plain
 `application/cbor-seq` is `EnvelopeError::Unsigned`.
 
+**From the TypeScript client.** *(Unreleased on main (after 0.24.0), [cratestack#1562](https://github.com/cratestack/cratestack/pull/1562), refs [#1020](https://github.com/cratestack/cratestack/issues/1020).)*
+The sealer of [`createSealedSubscriptions`](#from-the-typescript-client) gains `chainFetchFor(target, fetch)`, the
+sealed `fetch` for this open, and the generated reader uses it for a subscription the schema does **not** mark
+`@frames(unsigned)`. Nothing changes at the call site: the runtime is built as for a marked subscription, and
+`client.procedures.<name>(..)` yields the frames.
+
+- **Which transports pick it.** `"auto"` and `"cbor-seq"`. The open is the sealed `POST` of the input's CBOR with
+  `Accept: application/vnd.cratestack.cose-seq+cbor-seq`, and the reader gets plain `application/cbor-seq` whose frames
+  were released only after the checkpoint that covers them verified.
+- **No verification code in TypeScript.** `chainFetchFor` reuses `CoseClient.openStream` through the same
+  `verifiedStream` as [`createSealedStreamLink`](#signed-streams-from-typescript): the verifier is the Rust
+  `ChainVerifier` (WASM or napi). A tampered, dropped, reordered or injected frame, a checkpoint of another response,
+  and a body cut before its terminal checkpoint error the body with `CoseFailure` `rejected`. More than 16 MiB without
+  a checkpoint is refused, as for a `@stream`.
+- **The subscription ends when the body does.** The generated reader does not stop at the `end` frame: it ends when the
+  body ends, which is after the terminal checkpoint verified. A stream cut right after `end` is an error, never a clean
+  end. A producer that failed delivers its signed error as the error.
+- **A downgrade is rejected.** Any `2xx` that is not the signed stream, a plain `application/cbor-seq` and one marked
+  `Cratestack-Frames: unsigned` included, is refused with `CoseFailure` `rejected`. An unsigned refusal is still
+  `unsigned_refusal`, and a sealed one reaches you with its real code.
+- **Still refused, with nothing sent.**
+  - An `"sse"` pin on an unmarked subscription (a chain is `application/cbor-seq`): `streams_unsupported`.
+  - A socket pin (`"websocket"`, `"webtransport"`): `streams_unsupported`.
+  - A sealer without `chainFetchFor` (one that predates it, or one you wrote): `streams_unsupported`.
+  - A Mac0 client: `CoseFailure` `misuse` (a Mac0 holder could forge a chain).
+  - A REST route: `CoseFailure` `misuse`. The sealed open there is a `GET` with a body, which `fetch` cannot send
+    ([cratestack#1407](https://github.com/cratestack/cratestack/issues/1407)), so TypeScript reads a subscription chain
+    over `transport rpc` only. The Rust client sends the REST open on native targets.
+- **Unchanged.** A subscription marked `@frames(unsigned)` keeps its unsigned frames over `"sse"` or `"cbor-seq"`
+  (`fetchFor`), and a runtime with no `subscriptions.seal` is untouched.
+
 Tests: `crates/cratestack-axum/src/envelope_layer/tests/signed_subscription_chain.rs` and
 `signed_subscription_chain_attacks.rs` (the happy path, `ready` checkpointed at once, an idle subscription
 checkpointed by the clock, tamper, drop, reorder, inject, truncation at every cut, a replay under another request,
 Mac0), and `crates/cratestack-api/tests/cose_client_stream_support/chain_cases.rs` (the generated Rust client on REST
-and RPC, both consumption modes).
+and RPC, both consumption modes); for TypeScript, `packages/cratestack-cbor/tests/sealed-subscription-chain.test.ts` (the real
+verifier over the shared `chain.json` vectors: the happy path, every tamper and cut, Mac0 and REST refusal, downgrades) and
+`crates/cratestack-client-typescript/tests/js/subscriptions-sealed/sealed.test.ts` (the generated reader against a fake
+sealer).
 
 ### Resuming a signed stream
 
 ::: warning
 **Unreleased on main (after 0.24.0)**, [cratestack#1556](https://github.com/cratestack/cratestack/pull/1556),
-refs [#1019](https://github.com/cratestack/cratestack/issues/1019) (ADR 0006 section 6). **This is the server
-and schema half, and it is not usable from a generated service yet.** What is missing is listed
-[below](#what-is-not-built-yet): the generated `ProcedureRegistry` does not hand a producer its cursor, and no
-client sends the header.
+refs [#1019](https://github.com/cratestack/cratestack/issues/1019) (ADR 0006 section 6). The server and schema
+half landed first. Since [cratestack#1563](https://github.com/cratestack/cratestack/pull/1563) the generated `ProcedureRegistry` hands a producer its cursor
+([What a generated producer writes](#what-a-generated-producer-writes)) and the **Rust client** resumes
+([Resuming from the Rust client](#resuming-from-the-rust-client)). TypeScript and Dart do not send the header yet;
+see [what is not built yet](#what-is-not-built-yet).
 :::
 
 A sync that dies at 80% should resume at 80%. A procedure marked `@stream(resumable)` promises that its producer
@@ -2216,7 +2253,7 @@ implement `own_verify_key`), serves streams but cannot resume them, and gets the
   one the server sent (the client may have lost the later ones). A cursor longer than `MAX_CURSOR_LEN` (2048 bytes)
   is not noted, so that checkpoint carries none.
 
-**What a producer does.** The handler of a resumed request finds `cratestack_core::ResumeFrom { seq, cursor }` in
+**What a producer does (a hand-written handler).** The handler of a resumed request finds `cratestack_core::ResumeFrom { seq, cursor }` in
 its request extensions. It is trusted (server-signed for this principal and request), so a handler restarts from
 the cursor without validating it as client input; `seq` is the items the client already verified, so the first new
 item is number `seq + 1`. A resumable handler puts `cratestack_core::ResumeCursors::new(|item| ..)` in its
@@ -2230,15 +2267,95 @@ implementor changes.
 **Verifiers.** A checkpoint payload may now be `[seq, h_seq, resume: bstr]`. The Rust `ChainVerifier` accepts it as
 an ordinary checkpoint; a TypeScript or Dart verifier must do the same when it verifies chains.
 
+#### What a generated producer writes
+
+*(Unreleased on main (after 0.24.0), [cratestack#1563](https://github.com/cratestack/cratestack/pull/1563), refs [#1019](https://github.com/cratestack/cratestack/issues/1019).)*
+A generated service needs no hand-written layer plumbing. For a `@stream(resumable)` procedure the generated
+`ProcedureRegistry` trait has **two** methods, and REST and RPC share the one generated dispatch:
+
+```rust
+// procedure ticks(args: TickerArgs): Tick[]  @stream(resumable)
+fn ticks(
+    &self,
+    db: &Cratestack,
+    ctx: &CratestackContext,
+    args: ticks::Args,
+    resume: Option<cratestack::ResumeFrom>, // after `args`, before `_authorized`
+    _authorized: ticks::Authorized,
+) -> impl Stream<Item = Result<ticks::Item, CratestackError>> + Send;
+
+/// The cursor valid after `item`, or None when it has none.
+fn ticks_cursor(item: &ticks::Item) -> Option<Vec<u8>>;
+```
+
+- **`resume`** is `Some(ResumeFrom { seq, cursor })` when the request continues a stream the client verified up to a
+  checkpoint: yield only the items after the one whose `<name>_cursor` gave `cursor` (a keyset read, not an offset).
+  It is trusted, as above. A producer that ignores it restarts from the top, the chain still verifies and the client
+  sees repeats.
+- **`<name>_cursor(item)`** is **required** (not defaulted), so a resumable procedure cannot silently be
+  non-resumable. It reads the cursor off an item, for instance its keyset key. The generated dispatch hands the layer
+  `cratestack_axum::resume_cursors_for::<Item>(<name>_cursor)`, a `ResumeCursors` that decodes each sealed CBOR item
+  back to the item type and calls it, so the checkpoints carry cursors. An item that does not decode to the item type
+  (a compact wire rewrite) has no cursor, so a checkpoint after it is not resumable: refusing a resume is safe, minting
+  a wrong cursor is not.
+- **Breaking, for the implementors of an existing `@stream(resumable)` procedure only.** Add the `resume` parameter
+  and the `<name>_cursor` function. A bare `@stream` procedure and every generated client signature are unchanged
+  (the attribute adds no wire type).
+
+#### Resuming from the Rust client
+
+*(Unreleased on main (after 0.24.0), [cratestack#1563](https://github.com/cratestack/cratestack/pull/1563).)* With the `cose` feature of `cratestack-client-rust` and a Sign1
+envelope, the client keeps what it verified and sends it back. Resuming is a property of the runtime client, not
+of a generated method signature, so you build a client for the repeated call:
+
+```rust
+use cratestack_client_rust::{ResumeToken, ResumeTracker};
+
+// 1. Record the resumable checkpoints of every signed stream this client reads.
+let tracker = ResumeTracker::new();
+let runtime = CratestackClient::cbor(config).with_envelope(envelope)?.with_resume_tracker(&tracker);
+// ... read the stream; it drops after the checkpoint at item 80 ...
+
+// 2. Read the latest verified checkpoint once the stream failed or ended.
+let token: ResumeToken = tracker.latest().expect("a verified checkpoint");
+assert_eq!(token.seq(), 80);
+
+// 3. Repeat the same call (operation, arguments, identity) on a client that resumes from it.
+let runtime = CratestackClient::cbor(config).with_envelope(envelope)?.resuming(token);
+// the stream yields items 81.. and its chain verifies
+```
+
+- **`ResumeTracker`** (`client.with_resume_tracker(&tracker)`) records the latest resumable verified checkpoint of every
+  signed stream. A checkpoint is recorded after the items it covers were handed to the receiver, which may not have read
+  them yet: read `latest()` once the stream failed or ended, and a caller that stops early compares `ResumeToken::seq()`
+  with the items it consumed.
+- **`ResumeToken`** has `seq()` (the items it covers), `header_value()` (the `Cratestack-Resume` value), and
+  `checkpoint()` / `ResumeToken::from_checkpoint(..)` to keep one across a restart. `from_checkpoint` checks nothing:
+  the server refuses a checkpoint it did not sign for the call.
+- **`client.resuming(token)`** sends `Cratestack-Resume` on the signed streams that client reads and verifies the
+  continuation from the token's count and hash, so a resumed chain **keeps verifying**: a tampered, dropped or
+  reordered item in the rest is rejected as before. It works on the generated REST `*_streamed` methods and on the RPC
+  `call_streaming`. The stream yields the items after the first `seq()`, and a resumed stream is itself resumable
+  (give it its own `ResumeTracker`). Use it for the one call that repeats the dropped stream: another operation, query
+  or principal is refused.
+- **Refused by the server, end to end.** A forged checkpoint, a checkpoint of another operation, and the header on a
+  procedure that is not `@stream(resumable)` (its message says it "cannot be resumed") all fail the stream with the
+  `400` of the table above, and no item is yielded.
+- **`cratestack-cose`** (for a client of your own): `ChainVerifier::resume_checkpoint()` returns the latest verified
+  `ResumeCheckpoint { frame, seq, hash }`, and `CoseEnvelope::resumed_chain_verifier(bind, &checkpoint)` is a verifier
+  whose hash and count continue the dropped stream under the resumed request's binding.
+
+Tests: `crates/cratestack-api/tests/cose_client_resume_rest.rs` and `cose_client_resume_rpc.rs` (a stream dropped at 80
+of 100 resumes with items 81 to 100 exactly and the chain verifies; a resumed stream is resumable in turn; the three
+refusals), `crates/cratestack-cose/tests/chain_resume_verify.rs`, and the codegen tests in `cratestack-macros`.
+
 #### What is not built yet
 
-- **Generated producer plumbing.** A `@stream(resumable)` procedure compiles and is listed in `RESUMABLE_STREAMS`,
-  but the generated `ProcedureRegistry` method does not yet pass the producer its `ResumeFrom` or collect cursors
-  into `ResumeCursors`. Until then only a hand-written handler can resume.
-- **Clients.** The Rust client does not send `Cratestack-Resume` or restart a stream; TypeScript and Dart follow.
-  No generated client changes shape.
-- **`@stream(checkpoint: N)`**, resuming unsigned streams, signed subscriptions
-  ([#1020](https://github.com/cratestack/cratestack/issues/1020)). MCP is exempt (ADR 0002 D5).
+- **TypeScript and Dart clients** do not send `Cratestack-Resume`, so there is no resume call surface there. A
+  TypeScript chain already verifies a checkpoint that carries a `resume` token (the verifier is the shared Rust one);
+  Dart verifies no chain. No generated client changes shape.
+- **`@stream(checkpoint: N)`**, resuming unsigned streams, and keyset producers over `@@paged` (the producer writes its
+  own keyset). MCP is exempt (ADR 0002 D5).
 
 #### Risks that are documented, not closed
 
@@ -2309,7 +2426,7 @@ frames.
 **Not covered.** Dart verifies no chain and asks for no signed stream: the Dart HTTP adapter refuses a checkpoint.
 TypeScript verifies one now ([Signed streams from TypeScript](#signed-streams-from-typescript)), over the WASM and napi
 exports of the verifier. The Flutter FFI decoder frames and classifies but does not verify, and the runtime
-`execute_streamed` path still refuses an envelope. A subscription is read as a chain by the Rust client
+`execute_streamed` path still refuses an envelope. A subscription is read as a chain by the Rust client and, over RPC, by TypeScript
 ([Signed subscriptions in chain mode](#signed-subscriptions-in-chain-mode)).
 
 ## Limits

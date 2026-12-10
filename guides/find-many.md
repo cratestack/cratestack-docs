@@ -421,10 +421,15 @@ let pending = db
 - **No row locks.** A `.for_update()` / `.lock(..)` set before the switch is refused when the
   read is built or run (`BadRequest`).
 - **Already available, not new.** The anti-join is `FilterExpr::relation_none(..)` (`NOT EXISTS`,
-  with the related model's read scope) and `= ANY(array)` is `FieldRef::in_(..)`.
+  with the related model's read scope) and `= ANY(array)` is `FieldRef::in_(..)`. *(Unreleased on main
+  (after 0.24.0), [cratestack#1564](https://github.com/cratestack/cratestack/pull/1564).)* Postgres tests now cover both: `relation_none` applies the related
+  model's read scope and soft delete (`crates/cratestack-pg/tests/relation_none_scope.rs`), and
+  `entry_id` bounds prune partitions in `latest_per` and `where_latest`, checked with `EXPLAIN`
+  (`partition_pruning.rs`: the bounded read scans only the matching partition, an unbounded control scans all).
 - **Not implemented yet:** the parent-joined form (`deposit.find_many().latest_child(..)`
-  returning parents), `COLLATE "C"` ordering, REST, RPC and generated-client exposure, and the
-  embedded SQLite backend (no `DISTINCT ON`). The rest of #1447 is open.
+  returning parents), REST, RPC and generated-client exposure, and the
+  embedded SQLite backend (no `DISTINCT ON`). The rest of #1447 is open. `COLLATE "C"` ordering
+  is [below](#ordering-with-a-fixed-collation).
 
 ## Null-safe equality
 
@@ -446,7 +451,66 @@ For a whole-row match, `FilterExpr::row_not_distinct_from(values)` takes an iter
 `SqlColumnValue { column, value }` (an input's `sql_values()` fits) and ANDs one
 `IS NOT DISTINCT FROM` per column; the bulk writes below expose it as
 `.where_row_not_distinct_from(values)`. `.where_expr(FilterExpr::row_not_distinct_from(..))`
-also works on `find_many`. It is not on `find_unique` yet.
+also works on `find_many`.
+
+### On `find_unique` and `find_many`
+
+*(Unreleased on main (after 0.24.0), [cratestack#1564](https://github.com/cratestack/cratestack/pull/1564), refs [#1450](https://github.com/cratestack/cratestack/issues/1450) and [#1447](https://github.com/cratestack/cratestack/issues/1447).)*
+`find_unique(id)` and `find_many()`, and their `.bind(ctx)` forms, take the same whole-row match:
+
+```rust
+// Is the row with id 1 exactly this? A NULL in `values` matches a NULL column.
+let exact = db
+    .row_match()
+    .bind(ctx)
+    .find_unique(1)
+    .where_row_not_distinct_from(values) // Vec<SqlColumnValue>
+    .run()
+    .await?; // None when the row exists but differs
+```
+
+- **`find_unique` also gets `.where_(filter)` and `.where_expr(filter_expr)`**, `AND`ed with the primary key. A row
+  that has the id but fails the filter reads as `None`, the same as a missing row.
+- **The read policy and the soft-delete scope still apply.** The filters are `AND`ed with them, never instead: an exact
+  match on a row the caller may not read is `None`, as it was without the filter. The filters carry through `.select(..)`.
+- **Where it is.** These are the `cratestack-sqlx` read builders that `cratestack-pg` re-exports, server-side Rust.
+  The projected `find_many` (`.select(..)`) has no `where_row_not_distinct_from` method:
+  `.where_expr(FilterExpr::row_not_distinct_from(..))` does the same there. The embedded SQLite delegates
+  (`cratestack-rusqlite`) have `.where_expr(..)` and no `where_row_not_distinct_from` method.
+- **Not on the wire.** No request parameter reaches these methods, so REST, RPC and the generated clients are unchanged.
+
+Tests: `crates/cratestack-pg/tests/read_row_match.rs` (a null-safe match on `find_unique` and `find_many`, a miss, and
+the read policy not bypassed by an exact match).
+
+## Ordering with a fixed collation
+
+*(Unreleased on main (after 0.24.0), [cratestack#1564](https://github.com/cratestack/cratestack/pull/1564), refs [#1447](https://github.com/cratestack/cratestack/issues/1447).)*
+A text sort follows the database's locale, so the same query can order differently on two servers. A keyset page or
+a stable export wants byte order. `OrderClause::collate(Collation::C)` asks for it:
+
+```rust
+use cratestack::Collation;
+
+let rows = db
+    .row_match()
+    .bind(ctx)
+    .find_many()
+    .order_by(row_match::label().asc().collate(Collation::C)) // ORDER BY label COLLATE "C" ASC
+    .run()
+    .await?;
+```
+
+- **Postgres** renders `col COLLATE "C" ASC`; the **embedded SQLite backend** renders `col COLLATE BINARY ASC`, the same byte
+  order. `Collation` is re-exported by `cratestack-pg`, `cratestack-sqlx` and `cratestack-sqlite`.
+- **A closed enum.** `Collation::C` is the only value, so no collation name is ever caller text and nothing reaches
+  the SQL from a request. The wire `orderBy` is converted by `to_order_clause`, which never sets one, so REST, RPC and
+  the generated clients cannot ask for a collation.
+- **Where it applies.** Column and relation-scalar sort keys. A distance (vector) sort key has no text key and ignores it.
+- **For code that builds an `OrderClause` by struct literal:** the type gained a public `collation: Option<Collation>`
+  field, so add `collation: None`. `FieldRef::asc()` / `desc()` and `OrderClause::column(..)` set it for you.
+
+Test: `crates/cratestack-pg/tests/read_row_match.rs` (`COLLATE "C"` ordering against a column's own collation; it skips that
+comparison when the test database lacks the ICU collation `und-x-icu`).
 
 ## Bulk writes: set expressions and bounded batches
 
