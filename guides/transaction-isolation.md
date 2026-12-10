@@ -1,6 +1,6 @@
 ---
 title: Transaction Isolation
-description: Explicit isolation levels and retry-on-serialization-failure semantics through `run_in_isolated_tx`, and the `@isolation` procedure attribute (enforced since 0.14.1; ignored through 0.14.0).
+description: Explicit isolation levels and retry-on-serialization-failure semantics through `run_in_isolated_tx`, the `@isolation` procedure attribute (enforced since 0.14.1; ignored through 0.14.0), and, unreleased on main, advisory locks, row-locking reads (`.lock(Lock::..)`), `claim()` and the database clock (`tx.now()`).
 ---
 
 # Transaction Isolation
@@ -498,6 +498,146 @@ Lock ordering is yours to get right:
 SQLite has no `Tx` handle and no advisory locks (its write transactions are already
 serialised), so these methods do not exist there: a compile error, not a silent no-op. They
 have no schema, REST, RPC or client surface.
+
+## Row locks on a read
+
+*(unreleased on main, [cratestack#1530](https://github.com/cratestack/cratestack/pull/1530), closes [#1418](https://github.com/cratestack/cratestack/issues/1418); Postgres only)*
+`find_unique(..)` and `find_many()` take a row lock, so two writers of one row can be serialised
+without raw SQL. The lock modes are the Postgres ones, in the `Lock` enum exported from
+`cratestack`:
+
+| Call | SQL | Blocks |
+| --- | --- | --- |
+| `.lock(Lock::Update)` | `FOR UPDATE` | every other lock mode (what a `DELETE` or a key-column `UPDATE` takes) |
+| `.lock(Lock::NoKeyUpdate)` | `FOR NO KEY UPDATE` | other writers; not `KeyShare`, so foreign-key checks against the row still go through |
+| `.lock(Lock::Share)` | `FOR SHARE` | every writer of the row; other `Share` and `KeyShare` readers are allowed |
+| `.lock(Lock::KeyShare)` | `FOR KEY SHARE` | only `Update` (a delete or a key change) |
+| `.for_update()` | `FOR UPDATE` | the same as `.lock(Lock::Update)`, kept as it was |
+
+`.nowait()` and `.skip_locked()` choose what happens when another transaction already holds the
+row: `.nowait()` fails at once with SQLSTATE `55P03`, `.skip_locked()` leaves the locked row out
+of the result. They are a last-one-wins pair (Postgres rejects both together). The builders that
+take them are `find_unique` and `find_many`, in their plain, `.select(..)` and `.include(..)`
+forms, on both the plain and the `.bind(ctx)` delegates.
+
+```rust
+use cratestack::Lock;
+
+db.transaction(async |tx| {
+    let account = db
+        .account()
+        .find_unique(account_id)
+        .lock(Lock::NoKeyUpdate)
+        .run_in_tx(tx, &ctx)
+        .await?
+        .ok_or(CratestackError::NotFound("account".to_owned()))?;
+    // no other transaction can update or delete this row until this one ends
+    db.account()
+        .update(account_id)
+        .set(UpdateAccountInput { balance: Some(account.balance - amount), ..Default::default() })
+        .run_in_tx(tx, &ctx)
+        .await?;
+    Ok::<_, CratestackError>(())
+})
+.await?;
+```
+
+Things that bite:
+
+- **A locked read needs a transaction.** A row lock lives until the transaction that took it
+  commits or rolls back. `.lock(..).run(ctx)` (or `.for_update().run(ctx)`) on the bare pool
+  returns `CratestackError::BadRequest`, because the lock would end with the statement. Use
+  `run_in_tx(tx, ctx)` inside `db.transaction(..)`; inside an
+  [`@isolation` procedure](#procedure-level-isolation) `.run(ctx)` already runs on the
+  procedure's transaction, so it is allowed there. `.nowait()` or `.skip_locked()` without
+  `.lock(..)` is refused the same way, on every path. It is a runtime error, not a compile
+  error: the builders are shared with the unlocked read.
+- **Behaviour change.** Before #1530, `.for_update().run(ctx)` on the pool ran, unlocked and
+  uselessly. It now returns `BadRequest`; move it into `db.transaction(..)`.
+- **The read policy applies in the same statement.** Only rows the caller may read (and that
+  are not soft-deleted) are locked, and the filter is part of the locking statement, so
+  Postgres re-checks it after waiting for a lock.
+- **Only the model's own rows are locked**: not the rows a relation filter reads, and not the
+  side-loaded relation of `.include(..)` (only the parent rows are locked).
+- Keep the locked section short, take locks in one order, and take them before the first
+  write. Row locks and [advisory locks](#advisory-locks-inside-a-transaction) are not ordered
+  against each other either.
+- SQLite has no row locks (its write transaction already locks the whole database), so
+  `.lock(..)` does not exist on the embedded delegates: a compile error, not a silent no-op.
+  There is no schema, REST, RPC or client surface.
+
+## Claiming a batch: `claim()`
+
+*(unreleased on main, [cratestack#1531](https://github.com/cratestack/cratestack/pull/1531), closes [#1441](https://github.com/cratestack/cratestack/issues/1441); Postgres only)*
+A job, notification or webhook queue that reads rows with a lock and then updates them takes two
+statements, so two workers can pick the same row between them, or one waits on the other's locks.
+`db.<model>().claim()` (and `.bind(ctx).claim()`) is one statement that never waits on a held
+row:
+
+```sql
+UPDATE t SET .. WHERE pk IN (
+  SELECT pk FROM t WHERE <filters> AND <update policy>
+  ORDER BY .. LIMIT n FOR UPDATE SKIP LOCKED
+) RETURNING ..
+```
+
+```rust
+let batch = db
+    .job()
+    .claim()
+    .where_(job::status().eq("pending"))
+    .order_by(job::dueAt().asc())
+    .limit(50)
+    .set(UpdateJobInput {
+        status: Some("claimed".to_owned()),
+        owner: Some(worker_id.clone()),
+        ..Default::default()
+    })
+    .run(&ctx)
+    .await?; // Vec<Job>: the rows this call updated
+```
+
+| Method | Purpose |
+| --- | --- |
+| `.where_(filter)`, `.where_expr(expr)`, `.where_any(exprs)`, `.where_optional(opt)` | which rows may be claimed (none is required; relation filters and `in_` work) |
+| `.order_by(clause)` | which rows are taken first; add the primary key as a tiebreaker for a total order |
+| `.limit(n)` | the batch bound, **required**, `n >= 1`; a claim without one fails before any SQL runs |
+| `.set(input)` | the patch applied to every claimed row (an `Update<Model>Input`): a lease instant, a claim token. The values are yours, not the database clock's |
+| `.preview_sql()` | the approximate SQL, with placeholders for the filters, policy and ordering |
+| `.run(&ctx)` | returns `Vec<M>`: exactly the rows updated, at most `n`, in no guaranteed order (which rows are picked does follow `ORDER BY`) |
+| `.run_in_tx(&mut tx, &ctx)` | the same on your transaction; the locks live until you commit or roll back. Returns a `RunInTxOutcome<Vec<M>>` (`.value`), with the `AuditSink` fan-out and outbox drain left to you, as for `update_many` |
+
+On the `.bind(ctx)` delegate the same builder has `.run()` and `.run_in_tx(&mut tx)`.
+
+- **A short or empty batch is normal.** Rows another transaction holds are skipped, not waited
+  for, so a claimer racing others gets disjoint rows and never blocks.
+- **It behaves as `update_many`** otherwise: the update policy, the soft-delete filter, the
+  `@version` bump, `@@audit` and `@@emit(updated)` apply per claimed row.
+- **Only this model's rows are locked.** A relation filter renders as an `EXISTS` subquery,
+  which `FOR UPDATE` does not extend into.
+- Not included: a per-group limit before the global one (`limit_per`, per-tenant fairness for a
+  dispatcher), which #1441 keeps open, and any SQLite form (no row locks). A server-side Rust
+  builder like `insert_if_absent`: no REST route, RPC procedure or generated client.
+
+## The database clock
+
+*(unreleased on main, [cratestack#1530](https://github.com/cratestack/cratestack/pull/1530); Postgres only)*
+`@default(now())` is the **application's** clock (`DateTime::now()` in the generated insert).
+To stamp a value from the clock every replica shares, read the database's; each call returns
+`cratestack::DateTime` and costs one round trip:
+
+| Call | SQL | Use it for |
+| --- | --- | --- |
+| `tx.now().await?` | `clock_timestamp()` | stamping a signing time or lease expiry inside `db.transaction(..)`. It moves between statements, and is later than any commit the earlier statements waited for |
+| `tx.transaction_now().await?` | `transaction_timestamp()` | one identical time across the transaction, or comparing with columns written with `now()` in it. It can precede a commit this transaction waited for, so do not use it to order events |
+| `db.now().await?` | `clock_timestamp()` | the same clock read on a pooled connection (there is no transaction to share, so no `transaction_now` form). Generated on `Cratestack` and on the `@isolation` handle, where it reads on the pool, not the procedure's transaction |
+
+Inside a transaction, read the clock after taking row locks if the stamp must order after the
+writers that held them. For a value filled by Postgres at insert time, declare a database
+function default instead (`@default(clock_timestamp())`, with `functions = ["clock_timestamp"]` in the
+`datasource db` block).
+Using the clock as a value inside `SET` or `WHERE` is not part of this change. No schema, REST,
+RPC or client surface.
 
 ## What this is not
 

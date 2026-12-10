@@ -232,6 +232,71 @@ impl cratestack_schema::procedures::ProcedureRegistry for Procedures {
 See [Pagination](./pagination) for the full `Page<T>`/`PageInfo`
 contract this mirrors.
 
+## Grouped aggregates
+
+*(unreleased on main, [cratestack#1529](https://github.com/cratestack/cratestack/pull/1529), first slice of [#1446](https://github.com/cratestack/cratestack/issues/1446); Postgres only, server-side Rust)*
+`.aggregate()` on its own returns one scalar per round trip with no `GROUP BY`. For one typed
+row per group, chain `.group_by([..])` and `.select([..])`, then run it into any type that
+implements `sqlx::FromRow<PgRow>`. Unlike a [`query` block](./declarative-query) or raw SQL, it
+applies `@@allow(read)` and the soft-delete scope to the rows before grouping (the same `WHERE`
+as `find_many` and `count`), and `.run_in_tx` joins the caller's transaction and snapshot.
+
+```rust
+use cratestack::agg;
+use cratestack_schema::job;
+
+let rows: Vec<Census> = db
+    .job()
+    .bind(ctx)
+    .aggregate()
+    .group_by([job::kind()])
+    .select([
+        agg::count_all(),
+        agg::min(job::dueAt()),
+        agg::count_all().filter(job::dueAt().lt(20)).alias("overdue"),
+    ])
+    .run_in_tx(&mut tx) // or .run::<Census>() on the pool
+    .await?;
+```
+
+`Census` has the fields `kind`, `count`, `min_due_at` and `overdue`: the output columns are the
+group columns plus each aggregate's alias. It needs a hand-written or derived
+`sqlx::FromRow<PgRow>` impl; there are no schema-declared row types yet.
+
+| Function | SQL | Default alias |
+| --- | --- | --- |
+| `agg::count_all()` | `COUNT(*)` | `count` |
+| `agg::count(col)` | `COUNT(col)` (non-null values) | `count_<col>` |
+| `agg::sum(col)` | `SUM(col)` | `sum_<col>` |
+| `agg::avg(col)` | `AVG(col)` | `avg_<col>` |
+| `agg::min(col)` | `MIN(col)` | `min_<col>` |
+| `agg::max(col)` | `MAX(col)` | `max_<col>` |
+
+Each aggregate takes:
+
+- `.filter(filter)` (or `.filter_expr(expr)`): `AGG(..) FILTER (WHERE ..)`, ANDed when repeated.
+  Each aggregate in the row carries its own filter; the read policy still applies to every row
+  first.
+- `.alias("name")`: overrides the output column name (a `&'static str`).
+- `.as_text()`: casts the result to `::text`. Postgres returns `NUMERIC` for `SUM(bigint)`; with
+  `.as_text()` decode it as `Option<WideInt>` (a tuple struct over `i128`, exported from
+  `cratestack`; `Option` because a sum over no rows is `NULL`), so a sum above `i64::MAX` stays
+  exact.
+
+On the builder, `.where_(..)`, `.where_expr(..)`, `.where_any(..)` and `.where_optional(..)`
+narrow the rows before grouping, and `.preview_scoped_sql()` returns the exact SQL without
+running it. Without `.bind(ctx)`, the same builder takes the context at the end: `.run::<T>(&ctx)`,
+`.run_in_tx::<T>(&mut tx, &ctx)` and `.preview_scoped_sql(&ctx)`.
+
+- Groups come back ordered by the group columns. An empty `.group_by([])` groups the whole
+  table into one row.
+- An empty `.select([..])`, or an output name used twice (give one an `.alias(..)`), is a
+  `Validation` error.
+- Group columns are plain columns, not expressions, and there is no `HAVING`; for those, use a
+  [`query` block](./declarative-query).
+- No REST route, RPC procedure, generated client or SQLite (`cratestack-rusqlite`) equivalent
+  yet: the rest of #1446 is open.
+
 ## Generated clients
 
 Rust (the same generated types the server uses — `include_client_schema!`
