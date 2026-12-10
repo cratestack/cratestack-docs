@@ -252,6 +252,20 @@ A generated package that uses the marker also depends, by git at the same `--fes
 
 Every parse error points at the marker line: an unknown role or key, two markers on one procedure, a role on two procedures, a missing required role ("... but not `revoke`: the device roles are all-or-nothing"), a non-public leg, "`revoke` must not be public" (a `revoke` whose policy admits a caller with no session), a `proof:` field that is not `String` / `String?`, a shape mismatch ("has no `ambient`; it needs a required JWK", "has no source"). `@deviceAuth` is refused with "did you mean `@device_auth`?". `cratestack check` and the language server report them; the language server also completes `@device_auth` and shows the role on hover. `print-ir` lists the marker among a procedure's `attributes`. The marker is outside every per-operation contract digest, so no COSE AAD changes, and inside the whole-schema identity `x-cratestack-schema-sha`.
 
+## A step-up refusal and the session
+
+*(Since 0.17.1, [cratestack#1244](https://github.com/cratestack/cratestack/issues/1244).)* The preset
+does not re-authenticate for you. `CratestackFespalierTransport` hands the answer of the chain to the
+generated adapter, so a `401` that carries `error: "insufficient_user_authentication"` reaches your code
+as a `CratestackRestException` or `CratestackRpcException` whose `stepUp` is a `StepUpRequired`
+(`maxAge`, `acrValues`, `amr`, `unmet`), with `code`, `details`, `extra` and `challenges` typed as for any
+other transport. An answer a decorator wrapped in a `TransportStatusError` is unwrapped the same way. Wrap
+the call in `retryAfterStepUp(call, reprove)` and run fespalier's own re-proof in `reprove`; when it returns
+`true` the call is sent once more through the same chain, so the session's credentials and the signing
+layers apply again. What `reprove` does with the fespalier session is fespalier's to document.
+See [A step-up refusal in a generated client](/guides/auth-provider#a-step-up-refusal-in-a-generated-client)
+and [Step-up examples](/guides/step-up-examples).
+
 ## Known gaps
 
 - On 0.16.0–0.19.5, a generated call could not hand the transport chain a per-call attribute ([cratestack#1207](https://github.com/cratestack/cratestack/issues/1207)); *(since 0.19.6)* `CratestackCallOptions.extra` and `CratestackRpcCallOptions.extra` now populate `CratestackHttpRequest.extra`, which `CratestackFespalierTransport` forwards as `TransportRequest.attributes`.
