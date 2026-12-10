@@ -258,6 +258,48 @@ Devices enrolled before a rotation need re-pinning to learn a key you add afterw
 
 Tests: `crates/cratestack-cose/tests/keyset.rs`, `crates/cratestack-axum/src/cose_keys_tests.rs`.
 
+### Fetching and pinning from the Rust client
+
+*(Unreleased on main (after 0.24.0), [cratestack#1557](https://github.com/cratestack/cratestack/pull/1557), refs [#1012](https://github.com/cratestack/cratestack/issues/1012).)*
+Rust client, feature `cose`. **Nothing calls these for you:** the Rust client has no enrolment flow, so the caller
+passes the pins from `EnrollResponse.server_key_thumbprints`. The generated TypeScript and Dart clients do not fetch
+or store pins yet.
+
+```rust
+use cratestack_client_rust::{fetch_pinned_server_keys, pin_server_keys};
+
+// Fetch over an HttpTransport and pin in one step.
+let resolver = fetch_pinned_server_keys(&transport, &base_url, &enroll.server_key_thumbprints).await?;
+// Or pin bytes you fetched yourself.
+let resolver = pin_server_keys(&keyset_bytes, &enroll.server_key_thumbprints)?;
+// Then hand it to CoseEnvelope::client(..) as the response verifier.
+```
+
+Both return a `PinnedVerifierResolver` limited to the keys whose thumbprint is among the pins.
+
+**The trust rule: a key is trusted because its thumbprint was pinned, never because the server served it.** The
+key set is only a carrier for key bytes. A response signed by a published key that is not pinned fails as
+`EnvelopeError::Unverified`, however well it verifies.
+
+**Limits of the fetch** (`fetch_pinned_server_keys`):
+
+- It `GET`s `/.well-known/cratestack/cose-keys` under `base_url` (the origin plus any mount prefix; a missing
+  trailing slash is added) with `Accept: application/cose-key-set`, and follows **no redirect** (the transport
+  contract).
+- The answer must be a `2xx` with `Content-Type: application/cose-key-set` (parameters after `;` are ignored) and
+  at most `MAX_KEY_SET_BYTES` (16 KiB). The body is counted as it arrives, so an oversized one stops the read. Any
+  other status, media type or length is `ClientError::InvalidResponse`, and nothing is pinned.
+- No pins is `ClientError::BadInput` ("the enrolment response pinned no server keys"): with nothing pinned there
+  is nothing to trust. A malformed pin is refused **before** any network use. A key set that is not a valid
+  COSE_KeySet, or has no pinned key, is `ClientError::Codec`.
+- `PinnedVerifierResolver` needs **at least one** pin to match a published key, not all of them (existing
+  behaviour).
+
+**Key id vectors.** `crates/cratestack-cose/tests/vectors/keys.json` is the shared file (`be5de2f4bcdc383a` for the
+Ed25519 test key). The Rust test recomputes every entry from its key material, and the TypeScript conformance suite
+and the Dart vector body assert that a thumbprint equals the vector's and the `kid` is its first 8 bytes. TypeScript
+and Dart bind the Rust `cratestack-cose`, so they have no thumbprint code of their own.
+
 ## Sign1 devices and Mac0 services on one router
 
 ::: warning
@@ -1896,7 +1938,8 @@ checkpoint = Tag(48901, COSE_Sign1 over [seq, h_seq])         ; the last one: [s
 ```
 
 A checkpoint is signed under the same AAD that seeds the chain, so one taken from another response, or
-from the same request with another status, fails. Tag 48901 is `RPC_STREAM_CHECKPOINT_TAG`; the
+from the same request with another status, fails. On a `@stream(resumable)` stream a checkpoint also carries `resume`
+(`[seq, h_seq, resume]`), see [Resuming a signed stream](#resuming-a-signed-stream). Tag 48901 is `RPC_STREAM_CHECKPOINT_TAG`; the
 unsigned in-band error stays Tag 48900.
 
 **The terminal checkpoint is mandatory.** The last checkpoint carries `end: true`, or the
@@ -1935,7 +1978,7 @@ let envelope_layer =
 - **Deterministic and nonce-free.** Ed25519 and a definite-length encoding of the payload make the same
   stream the same bytes; `seq` belongs to one sealer that `finish` consumes.
 - **A custom `ServerEnvelope`** is unaffected: `stream_sealer` defaults to `None`.
-- **Not covered yet:** the per-op cadence, chain mode for an unsigned request sealed under a
+- **Not covered yet:** the per-op cadence (`@stream(checkpoint: ..)`, refused by the parser until it exists), chain mode for an unsigned request sealed under a
   `Cratestack-Nonce`, for Mac0 and for subscriptions ([#1020](https://github.com/cratestack/cratestack/issues/1020)),
   the measured overhead, and chain verification in TypeScript and Dart (only the Rust client verifies; the shared
 `conformance/cbor-seq/*48901*` vectors pin how every framer classifies a checkpoint).
@@ -1945,6 +1988,125 @@ Tests: `crates/cratestack-cose/tests/chain.rs` and
 reordered, injected, truncated, wrong-key, forged-error and cross-response item, on REST and RPC).
 The verifier in those tests is written from the ADR's formulas alone; the shipped verifier is
 `CoseEnvelope::chain_verifier`, below.
+
+### Resuming a signed stream
+
+::: warning
+**Unreleased on main (after 0.24.0)**, [cratestack#1556](https://github.com/cratestack/cratestack/pull/1556),
+refs [#1019](https://github.com/cratestack/cratestack/issues/1019) (ADR 0006 section 6). **This is the server
+and schema half, and it is not usable from a generated service yet.** What is missing is listed
+[below](#what-is-not-built-yet): the generated `ProcedureRegistry` does not hand a producer its cursor, and no
+client sends the header.
+:::
+
+A sync that dies at 80% should resume at 80%. A procedure marked `@stream(resumable)` promises that its producer
+can restart from a cursor. The server then keeps **no state**: it signs the cursor into the checkpoints it already
+sends, and accepts one of them back.
+
+```cstack
+procedure ticks(args: TickerArgs): Tick[]
+  @allow(auth() != null)
+  @stream(resumable)
+```
+
+**Grammar.** `@stream` and `@stream(resumable)` (spaces inside the parentheses are allowed) are the only forms.
+Refused at compile time: `@stream(checkpoint: 16|64|256)` ("not supported yet", the per-op cadence is planned),
+any other argument (the message names `@stream(resumable)`), `@stream()`, a repeat of `@stream` in any spelling
+("more than one @stream"), and everything a bare `@stream` refuses: a procedure that does not return a list,
+`@isolation`, `@device_auth`, `@mcp(tool)`, a subscription procedure and computed-bearing items. The one reader is
+`cratestack_core::schema::parse_stream_attribute`; `Procedure::is_stream` and `Procedure::is_resumable_stream`
+replace matching the attribute's text. The generated server module gains `RESUMABLE_STREAMS`, the op keys of the
+resumable procedures, which the generated `envelope_layer` passes to the layer
+(`EnvelopeLayerBuilder::resumable_streams(..)` for a hand-built one). An op with no row is not resumable. Declaring
+the attribute moves the op's contract digest (its text is part of the digest) and changes no client signature.
+
+**The wire.** A checkpoint of a resumable stream carries `resume`: `[seq, h_seq, resume]`, the terminal one still
+`[seq, h_seq, end]`. To resume, the client sends the last checkpoint it verified in a request header:
+
+```http
+POST /rpc/procedure.ticks HTTP/1.1
+Accept: application/vnd.cratestack.cose-seq+cbor-seq
+Cratestack-Resume: <base64url, no padding, of #6.48901(COSE_Sign1)>
+```
+
+The server checks **its own signature** on that checkpoint, then continues the chain: the running hash and the item
+count start at the checkpoint's `h_seq` and `seq`, and the new checkpoints are signed under the **resumed
+request's** binding (so a verifier holding `h_seq` continues the same hash). The header value is at most 8 KiB
+(`MAX_HEADER_BYTES`); a longer one is refused like any other bad checkpoint. A request without the header is an
+ordinary stream from the top.
+
+**Which requests may carry it.** All of these at once: the route is in `RESUMABLE_STREAMS` (and is not a
+subscription), the request is **signed** and asked for the chain in `Accept`, and the header appears once. REST
+and RPC share the code path. A request that fails one of them is a `400` before the handler runs:
+
+| Request | Answer |
+| --- | --- |
+| a route that is not `@stream(resumable)` | `400`, "this operation cannot be resumed: only a `@stream(resumable)` procedure accepts `Cratestack-Resume`" |
+| a signed request whose `Accept` does not name `application/vnd.cratestack.cose-seq+cbor-seq` | `400`, "`Cratestack-Resume` needs a signed stream" |
+| an **unsigned** request (answered with the layer's plain `400`) | `400`, "`Cratestack-Resume` resumes a signed stream only: sign the request" |
+| anything else that fails (below) | `400`, one message |
+
+**One refusal for every failure.** Every other cause gets the same sealed `400`, "`Cratestack-Resume` is not a
+resumable checkpoint this server issued to you for this request", so the answer never says why or whose
+checkpoint it was: an empty, malformed, oversized or repeated header, a forged or tampered checkpoint, a
+checkpoint signed by a registered **client** key, one issued to **another principal**, one of another operation,
+path parameters, query or contract, a **terminal** checkpoint, and a checkpoint with no cursor. A Mac0 envelope,
+or a signer that cannot give its own verification key (`ServiceKeySigner`, a custom `CoseSigner` that does not
+implement `own_verify_key`), serves streams but cannot resume them, and gets the same refusal.
+
+**Binding.**
+
+- **Own key only.** The checkpoint is verified with `CoseSigner::own_verify_key` (`Ed25519Signer`, `P256Signer` and
+  `ExternalSigner` implement it), never the resolver of request keys, so a registered client cannot mint a checkpoint.
+- **Same request shape.** A checkpoint was signed under the digest of the request it answered, and a resumed
+  request is a new one. So `resume` carries the original request's kind, digest and status inside the signed
+  payload, and every other element (audience, method, route, path parameters, query, contract, payload type) comes
+  from the resumed request. A checkpoint resumes the same operation with the same parameters and contract, and a
+  resume under another accepted contract digest is refused: the client restarts.
+- **Same principal.** The layer adds the principal the mapper gave the first request: `resume` is
+  `[principal, cursor]`, and another principal's checkpoint is refused as above.
+- **Only the cursor of an intermediate checkpoint.** All intermediate checkpoints are resumable, not only the last
+  one the server sent (the client may have lost the later ones). A cursor longer than `MAX_CURSOR_LEN` (2048 bytes)
+  is not noted, so that checkpoint carries none.
+
+**What a producer does.** The handler of a resumed request finds `cratestack_core::ResumeFrom { seq, cursor }` in
+its request extensions. It is trusted (server-signed for this principal and request), so a handler restarts from
+the cursor without validating it as client input; `seq` is the items the client already verified, so the first new
+item is number `seq + 1`. A resumable handler puts `cratestack_core::ResumeCursors::new(|item| ..)` in its
+response extensions, a function from an encoded item's bytes to its cursor (a keyset producer returns its sort key),
+so the next checkpoints carry cursors. A handler that ignores `ResumeFrom` restarts from the top: the chain still
+verifies and the client sees repeats, because the layer cannot tell. The handler runs the normal policies again, so
+authorization is re-evaluated; a cursor that no longer applies is the producer's to refuse.
+`StreamSealer::note_resume` and `ServerEnvelope::{open_resume, resumed_stream_sealer}` are defaulted, so no existing
+implementor changes.
+
+**Verifiers.** A checkpoint payload may now be `[seq, h_seq, resume: bstr]`. The Rust `ChainVerifier` accepts it as
+an ordinary checkpoint; a TypeScript or Dart verifier must do the same when it verifies chains.
+
+#### What is not built yet
+
+- **Generated producer plumbing.** A `@stream(resumable)` procedure compiles and is listed in `RESUMABLE_STREAMS`,
+  but the generated `ProcedureRegistry` method does not yet pass the producer its `ResumeFrom` or collect cursors
+  into `ResumeCursors`. Until then only a hand-written handler can resume.
+- **Clients.** The Rust client does not send `Cratestack-Resume` or restart a stream; TypeScript and Dart follow.
+  No generated client changes shape.
+- **`@stream(checkpoint: N)`**, resuming unsigned streams, signed subscriptions
+  ([#1020](https://github.com/cratestack/cratestack/issues/1020)). MCP is exempt (ADR 0002 D5).
+
+#### Risks that are documented, not closed
+
+- **No expiry.** A checkpoint never expires: a client can resume from an old one as long as the key, principal,
+  operation and parameters match. A time bound would need a clock claim in the payload, which is not added.
+- **The header is not in the signed binding.** `bound_headers` is a fixed two-element array, and adding to it is a
+  binding version bump. An on-path party could swap the header for another checkpoint of the same principal,
+  operation and query. The effect is a different resume position, which the client's verifier rejects (the first new
+  checkpoint does not continue the hash it holds), so it is a denial and not a forgery. Stripping the header
+  restarts the stream from the top, which the client detects too (the first checkpoint is not `seq + n`). This only
+  holds for a client that verifies the chain.
+
+Tests: `crates/cratestack-axum/src/envelope_layer/tests/resume.rs` and `resume_refusals.rs` (REST and RPC: resume
+at 80% of 100 items, twice, at the end, every refusal above), `crates/cratestack-cose/tests/chain_resume.rs`,
+`chain_resume_verify.rs`, and the grammar tests `tests_stream_resumable.rs` in `cratestack-parser`.
 
 ### Reading a signed stream from the Rust client
 

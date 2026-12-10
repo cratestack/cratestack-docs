@@ -748,6 +748,35 @@ signature and continues the chain from `h_seq`. A sync that dies at 80% resumes 
 only for producers that can restart from a cursor (keyset-paginated reads), marked
 `@stream(resumable)`.
 
+*Status, server half on `main` (after 0.24.0), [cratestack#1556](https://github.com/cratestack/cratestack/pull/1556), refs
+[#1019](https://github.com/cratestack/cratestack/issues/1019).* Built: `@stream(resumable)` (the argument set is
+closed; `@stream(checkpoint: ..)` is refused until it exists), `resume` in the signed checkpoint payload
+(`[seq, h_seq, resume]`), and `Cratestack-Resume` on REST and RPC, for a signed request in chain mode on a route in
+the generated `RESUMABLE_STREAMS` table only (anything else, and a repeated header, is a `400`). Decisions where this
+section was silent, each the conservative option:
+
+1. **The old AAD cannot be rebuilt from the new request.** A checkpoint is signed under the AAD of the request it
+   answered. `resume` therefore carries that request's kind, digest and status inside the signed payload; every other
+   AAD element comes from the resumed request, so a checkpoint resumes only the same operation, parameters, query and
+   contract. A resume under another accepted contract digest is refused.
+2. **The server's own key verifies, never the request resolver** (`CoseSigner::own_verify_key`), so a registered
+   client cannot mint a checkpoint. A signer without it (`ServiceKeySigner`, a custom one) cannot resume.
+3. **The principal is bound in the layer:** `resume` is `[principal, cursor]`. Another principal's checkpoint gets the
+   same `400` as a forgery, one message for every verification failure.
+4. **A terminal checkpoint, or one with no cursor, is not resumable.** Every intermediate checkpoint is.
+5. **No expiry.** Policies run again on the resumed request, so authorization is re-evaluated; a time bound would
+   need a clock claim in the payload.
+6. **The cursor is read by a function on the encoded item** (`ResumeCursors`), not a marker in the stream, so the wire
+   gains no tag. A handler that ignores `ResumeFrom` restarts from the top and the client sees repeats.
+7. **`Cratestack-Resume` is not in the signed binding** (`bound_headers` is a fixed two-element array; adding to it is
+   a binding version bump). Swapping it for another checkpoint of the same principal, operation and query yields a
+   different position the client's verifier rejects, and stripping it restarts the stream, which the verifier also
+   detects: a denial, not a forgery.
+
+Not built: the generated `ProcedureRegistry` does not give a producer its cursor yet, no client sends the header
+(Rust, TypeScript and Dart), `@stream(checkpoint: N)`, resuming unsigned streams, signed subscriptions. User-facing
+description: [Resuming a signed stream](/guides/signed-transport#resuming-a-signed-stream).
+
 **Subscriptions:** SSE is text, so binary COSE would need base64 (+33%). Signed subscriptions get a
 `GET` cbor-seq binding in chain mode with a time-based cadence, rather than signing over SSE.
 
@@ -773,6 +802,15 @@ large queues into several batches.
   a COSE_Sign1 (`cose_enroll.rs`) and gains the response-signing key thumbprint(s).
 - **Device keys** use the existing `DeviceKeyResolver`, indexed additionally by thumbprint prefix.
 - **Rotation:** the keyset holds old and new keys, and the kid selects between them.
+
+*Status, Rust client on `main` (after 0.24.0), [cratestack#1557](https://github.com/cratestack/cratestack/pull/1557), refs
+[#1012](https://github.com/cratestack/cratestack/issues/1012).* `fetch_pinned_server_keys` and `pin_server_keys`
+(`cratestack-client-rust`, feature `cose`) fetch or take the key set and return a `PinnedVerifierResolver`. **A key
+is trusted because its thumbprint was pinned, never because the server served it**: the key set is a carrier, and a
+published but unpinned key fails as `Unverified`. The fetch refuses anything but a `2xx` `application/cose-key-set`
+of at most 16 KiB, and no pins at all. The helpers take the pins from the caller: there is no enrolment flow in the
+Rust client, and the generated TypeScript and Dart clients do not fetch or store pins yet. Details:
+[Fetching and pinning from the Rust client](/guides/signed-transport#fetching-and-pinning-from-the-rust-client).
 
 ### 9. Schema-bound integer keys (separate codec, P3)
 
