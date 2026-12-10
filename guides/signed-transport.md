@@ -516,6 +516,27 @@ removed before the router sees the request.
   on (`princ:<sha256>`); see [Idempotency](./idempotency#principal-scoping) and
   [Rate limiting](./rate-limiting#key-function).
 
+## The request a header signer signs
+
+*(Since 0.17.1, [cratestack#1243](https://github.com/cratestack/cratestack/issues/1243), [ADR 0021](/internals/auth-seam-adr) §3.)*
+The COSE layer above binds its own AAD. A signature that your `AuthProvider` verifies instead (an
+`Authorization: Signature` header, a device signature, a DPoP proof) covers the **canonical request**
+the provider is handed as `RequestContext`, and a client signs the same thing:
+
+| Call | Method | Path | Body |
+|---|---|---|---|
+| REST procedure | `POST` | the declared route, e.g. `/$procs/whoAmI` | the wire bytes |
+| REST model | the route's method | the declared route, with the decoded `/<id>` | the wire bytes, or empty |
+| RPC unary | `POST` | `/rpc/<op_id>` | the raw frame bytes |
+| RPC batch | `POST` | `/rpc/batch` | the whole batch body, verified once |
+
+**A mount prefix is never part of it.** A router nested under `/api` hands the provider `/rpc/<op_id>`,
+so a client signs its request path minus its base URL's path. Behind the COSE layer the body is the
+opened payload. The full table (query, SSE, MCP, sync) is in
+[What the provider is given](/guides/auth-provider#what-the-provider-is-given), and
+`cratestack-auth-conformance` checks a provider against it
+([the conformance kit](/guides/auth-provider#testing-a-provider-the-conformance-kit)).
+
 ## Authenticate a signer
 
 A signed client sends no `Authorization` header, so your header `AuthProvider` has nothing to

@@ -42,6 +42,7 @@ impl AuthProvider for AppAuthProvider {
 * `query`
 * `headers`
 * `body`
+* `extensions`: the request's `http::Extensions`, filled in-process by the layers you installed before authentication (`ConnectInfo`, an mTLS peer, the COSE layer's `VerifiedSigner`). Unlike a header, a value here is not client-controlled.
 
 This keeps auth resolution outside generated handlers while avoiding direct dependency on a specific host framework request type.
 
@@ -81,7 +82,7 @@ return Err(AuthRefusal::unauthenticated("attestation expired")
 
 * `into_error()` turns the refusal into the `CratestackError` the provider returns. There is no `From` conversion, so `?` and `.into()` do not apply.
 * `AuthRefusal::unauthenticated(message)` is a `401` and `AuthRefusal::forbidden(message)` a `403`. The code stays `UNAUTHORIZED` / `FORBIDDEN` (RPC: `unauthenticated` / `permission_denied`), so a client that ignores the rest reads the refusal as before.
-* `with_member(name, value)` adds a top-level member next to `code` and `message`. The names `code`, `message` and `details` are ignored: a refusal cannot replace them.
+* `with_member(name, value)` adds a top-level member next to `code` and `message`. The names `code`, `message` and `details`, and `domainError` (which a client reads as a domain error), are ignored: a refusal cannot replace them.
 * `with_details(value)` sets `details`.
 * `with_challenge(value)` adds a `WWW-Authenticate` header (an RFC 6750 or RFC 9470 challenge, for instance). A value that is not printable ASCII is ignored.
 
@@ -201,6 +202,24 @@ not `/api/rpc/<op_id>`, so a client signs its request path minus its base URL's 
 the bytes the router received, before decoding and never re-encoded; behind a COSE envelope layer
 it is the opened payload.
 
+## What each transport does with a refusal
+
+*(Since 0.17.1, [cratestack#1208](https://github.com/cratestack/cratestack/issues/1208), [#1243](https://github.com/cratestack/cratestack/issues/1243), [ADR 0021](/internals/auth-seam-adr) §1.)*
+The provider is the same everywhere; what differs is where it runs and how its answer is shown.
+
+| Transport | When the provider runs | A refusal arrives as |
+|---|---|---|
+| REST | once per request | the status, the envelope with its members and `details`, the `WWW-Authenticate` headers |
+| RPC unary (`POST /rpc/<op_id>`) | once per request | the same status, members, `details` and headers, with the RPC code (`unauthenticated`, `permission_denied`) |
+| RPC batch (`POST /rpc/batch`) | once, before any frame runs | the unary body, status and headers for the **whole batch**; no frame runs. Policy and `@authn` refusals stay per frame |
+| SSE (`GET /rpc/subscribe/<op_id>`, `@stream` procedures) | once, before the stream starts | the RPC error path, so the same body and headers. After the stream is open, the context captured then is used for every event, and the server ends it with a typed frame (see [Subscriptions](/guides/subscriptions)) |
+| MCP Streamable HTTP | before each call, once your [credential presence rule](/guides/mcp#a-provider-that-does-not-use-bearer-tokens) lets the request through | the status, members and `details`; your challenges follow MCP's own `Bearer` one |
+| Sync (`/sync/*`) | once per request | 401 `unauthenticated`, 403 `forbidden`, a provider that cannot decide `internal` (its private detail never reaches the client); members next to `code`, challenges as headers |
+| WebTransport | on the control stream's first frame, or on the CONNECT headers | an error frame with the members and `details` on the control stream, then a close code (`4401` for a 401, `4403` for a 403, `4500` when the provider cannot decide); no challenges, as a frame has no headers |
+
+The conformance kit drives REST, RPC unary, RPC batch and MCP. It does not yet drive SSE, sync or
+WebTransport, so parity there is stated by the framework's own tests and not proven for your provider.
+
 ## Saying whether a request carries a credential
 
 *(Since 0.17.1, [cratestack#1243](https://github.com/cratestack/cratestack/issues/1243).)* A provider
@@ -266,7 +285,7 @@ it as a dev-dependency and write one test:
 
 ```toml
 [dev-dependencies]
-cratestack-auth-conformance = "0.17"
+cratestack-auth-conformance = "0.24"   # the version of your other cratestack crates
 ```
 
 ```rust
@@ -295,8 +314,8 @@ The kit compiles its own small schemas and sends every case through REST, RPC un
 A signer is handed the `Canonical` request (method, path, query, body) before it is sent, so a
 signing provider signs exactly what it will verify. It returns headers, or `Credentials` with
 request extensions for a credential an in-process layer records, such as the COSE envelope's
-verified signer. `Expected::refusal(&refusal)`, `Expected::unauthorized(message)` and
-`Expected::forbidden(message)` describe a refusal. On MCP a plain (non-`AuthRefusal`) error reads
+verified signer. `Expected::refusal(&refusal)`, `Expected::unauthorized(Some(message))` and
+`Expected::forbidden(Some(message))` (each takes an `Option<&str>`) describe a refusal. On MCP a plain (non-`AuthRefusal`) error reads
 with MCP's own fixed message, so the kit compares only its status and code there.
 
 CrateStack's own providers pass it: `CoseAuthProvider` (`tests/in_house_cose.rs`) and
@@ -317,7 +336,7 @@ one file:
 * `authkestra-oidc`: Authkestra's `JwtStrategy` with DPoP-bound access tokens, mapped onto the
   [principal contract](#the-principal-contract); its tests start `authkestra-op` in-process.
 
-Its README lists what each Authkestra provider has to do itself, such as rebuilding
+[Bring your own auth library](/guides/bring-your-own-auth) walks through two of them. Its README lists what each Authkestra provider has to do itself, such as rebuilding
 `http::request::Parts` for `JwtStrategy` and giving a refusal its code.
 
 ## Internal callers
