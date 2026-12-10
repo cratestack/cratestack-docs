@@ -329,7 +329,7 @@ for await (const item of client.procedures.ticksStream({ count: 100 })) {
 - **Needs `@cratestack/cbor`**, an optional peer, loaded on first use, because items are CBOR whatever the
   request's `codec`. See [TypeScript client generation](./typescript-client-generation#streaming-a-list-returning-procedure)
   for the presets and the name collision (`<x>Stream` beside `<x>`).
-- **Not streamed:** model `list` routes, and signed streams.
+- **Not streamed:** model `list` routes. A signed stream is read in chain mode: add `createSealedStreamLink` to `streamLinks` *(unreleased on main (after 0.24.0), [cratestack#1559](https://github.com/cratestack/cratestack/pull/1559))*, see [Signed streams from TypeScript](./signed-transport#signed-streams-from-typescript).
 
 ### Path 1d — Dart REST client via `<procedure>Streamed`
 
@@ -564,7 +564,7 @@ const client = new ExampleWidgetClientClient("https://api.example.com", {
 Two composition rules to keep straight:
 
 1. **`next` re-runs everything below it in the chain** — the real fetch *and* any links declared after it — never "just" the terminal fetch. That's what lets a retry link compose with an auth-refresh link declared earlier: calling `next` from the retry link re-invokes the auth-refresh link's own `next` chain on each attempt, not a shortcut straight to the network.
-2. **`stream()` calls bypass the chain entirely.** A link that wants to inspect a response body would need to clone/replay a streamed body, which defeats the point of streaming — so `call()` and `batch()` go through `links`, `stream()` doesn't. If you need logging or auth-refresh on streaming calls today, wrap the call site itself rather than relying on a link.
+2. **`stream()` calls bypass the chain entirely.** A link that wants to inspect a response body would need to clone/replay a streamed body, which defeats the point of streaming — so `call()` and `batch()` go through `links`, `stream()` doesn't. If you need logging or auth-refresh on streaming calls today, wrap the call site itself rather than relying on a link. (Sealing is a stream link, `createSealedStreamLink`, not a link of this chain.)
 
 This is **RPC-transport (`transport rpc`) only.** The REST binding (`transport rest`) doesn't have a link chain yet — that's a future ticket, not an oversight.
 
@@ -616,7 +616,7 @@ Schemas can't switch styles without migrating clients, so pick deliberately. If 
 
 `model.<X>.subscribe` and `subscription procedure` ops are served on `/rpc/subscribe/{op_id}` (SSE, or, with `Accept: application/cbor-seq`, a CBOR sequence of frames *(since 0.20.3, [cratestack#1001](https://github.com/cratestack/cratestack/issues/1001))*), and, with their extensions, over a WebSocket at `/rpc/ws` and over WebTransport. *(Since 0.18.0.)* See [Subscriptions](./subscriptions) for the delivery contract, the per-event read policy, the bindings and the clients.
 
-A `subscription procedure` marked `@frames(unsigned)` *(since 0.20.4, [cratestack#1378](https://github.com/cratestack/cratestack/issues/1378))* may be opened with a [signed request](./signed-transport#signed-subscriptions-frames-unsigned) (`POST /rpc/subscribe/{op_id}` carries the sealed message); its frames are plain hints. The generated Rust, TypeScript and Dart clients open it signed *(since 0.20.4)*; see [From the generated clients](./signed-transport#from-the-generated-clients).
+A `subscription procedure` marked `@frames(unsigned)` *(since 0.20.4, [cratestack#1378](https://github.com/cratestack/cratestack/issues/1378))* may be opened with a [signed request](./signed-transport#signed-subscriptions-frames-unsigned) (`POST /rpc/subscribe/{op_id}` carries the sealed message); its frames are plain hints. The generated Rust, TypeScript and Dart clients open it signed *(since 0.20.4)*; see [From the generated clients](./signed-transport#from-the-generated-clients). *(Unreleased on main (after 0.24.0), [cratestack#1561](https://github.com/cratestack/cratestack/pull/1561).)* A signed open that asks for `Accept: application/vnd.cratestack.cose-seq+cbor-seq` gets chain-signed frames, marked or not; see [Signed subscriptions in chain mode](./signed-transport#signed-subscriptions-in-chain-mode).
 
 ## Read Next
 

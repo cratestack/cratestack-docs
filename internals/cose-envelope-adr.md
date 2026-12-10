@@ -736,7 +736,10 @@ envelope. `Verified` holds at most 16 MiB of uncovered items. A body that ends w
 stream locally (`StreamsUnsupported`), so a Sign1 client no longer does. The verifier is `CoseEnvelope::chain_verifier` (`ChainVerifier`,
 `ChainError`); `StreamFrameKind` and `CborSeqChunkDecoder::feed_frames` do the detection in Rust, and the TypeScript and Dart framers
 recognise tag 48901 and refuse it (section 11: verification is Rust only). The shared vectors are `conformance/cbor-seq/*48901*`.
-Still open: wasm/napi exports, the Flutter FFI decoder and the Flutter guard. See [Reading a signed stream](/guides/signed-transport#reading-a-signed-stream-from-the-rust-client).
+Still open: the Flutter FFI decoder and the Flutter guard. See [Reading a signed stream](/guides/signed-transport#reading-a-signed-stream-from-the-rust-client).
+
+*Implementation status, TypeScript (unreleased on main, after 0.24.0, [cratestack#1559](https://github.com/cratestack/cratestack/pull/1559), refs [#1010](https://github.com/cratestack/cratestack/issues/1010)); the decision above is unchanged.*
+The WASM and napi exports exist: `client.openStream(..)` returns a `CoseStreamOpener` over `ChainVerifier`, `CoseChunkFeeder` frames with the TypeScript boundary scanner, and `createSealedStreamLink` and `sealedFetch` release items only after a covering checkpoint verified (`Verified` consumption only, with the 16 MiB uncovered cap). Sign1 only. `pinnedServerKeys(keyset, pins)` is the TypeScript form of the section 8 pin. See [Signed streams from TypeScript](/guides/signed-transport#signed-streams-from-typescript).
 
 **Per-item mode** (each item its own COSE_Sign1 with `cti = seq`) is opt-in per op, for items that
 must be verifiable on their own later.
@@ -779,6 +782,9 @@ description: [Resuming a signed stream](/guides/signed-transport#resuming-a-sign
 
 **Subscriptions:** SSE is text, so binary COSE would need base64 (+33%). Signed subscriptions get a
 `GET` cbor-seq binding in chain mode with a time-based cadence, rather than signing over SSE.
+
+*Implementation status (unreleased on main, after 0.24.0, [cratestack#1561](https://github.com/cratestack/cratestack/pull/1561), refs [#1020](https://github.com/cratestack/cratestack/issues/1020)); the decision above is unchanged.*
+The client opts in with `Accept: application/vnd.cratestack.cose-seq+cbor-seq` (no schema syntax; `@frames(chain)` stays reserved), on REST and RPC. The `ready` frame is checkpointed at once, a quiet subscription on the 2 s interval (keep-alive `null`s are chain items), and the terminal checkpoint is mandatory. Mac0 gets a sealed `406`; SSE and `@frames(unsigned)` are unchanged. The Rust client reads an unmarked subscription as a chain under `Auto` and `CborSeq` with a Sign1 envelope and the CBOR codec; TypeScript and Dart do not yet. See [Signed subscriptions in chain mode](/guides/signed-transport#signed-subscriptions-in-chain-mode).
 
 ### 7. Uploads: signing the offline queue
 
