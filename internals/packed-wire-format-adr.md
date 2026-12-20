@@ -106,7 +106,8 @@ In the main repository, unreleased:
 Not there yet:
 
 - the switch in the schema. This page does not decide how it is written;
-- `@share` and `@no_share` in the parser, and the check that asks for them;
+- `@share` in the parser, and the check that asks for `@share` or `@no_share`. (`@no_share` is in the parser. It has no effect on any body until packed bodies are served);
 - the default of 65,536. The codec still allows 1,048,576 values for a request, and has no number for a batch;
 - a shape for a model with a composite key (`@@id([a, b])`);
+- an answer on `@no_share` for a `@computed` field. The parser refuses `@no_share` there for now. A computed value is sent like any other, and its size can show whether two values are equal, so the question is open; `@@no_share` on the model, or `@no_share` on the procedure, covers it;
 - any server or client that sends a packed body.

@@ -610,11 +610,17 @@ clients) is under [16- and 32-bit `Int`](./scalars#16-and-32-bit-int).
 
 *(Unreleased; ships with the next release.)* `@no_share` marks a field, a relation or a
 procedure's whole answer, and `@@no_share` marks every field and relation of a model. They
-change the **wire shape** that `cratestack contract shape` prints (an `apart` node) and
-nothing else. **They have no effect on any body until packed bodies are served**
+show in the shape that `cratestack contract shape` prints (an `apart` node).
+**They have no effect on any body until packed bodies are served**
 ([ADR 0027](../internals/packed-wire-format-adr)): no byte that a server sends or reads
 today changes, and no check, policy or validator runs differently. They are accepted now so
 that a schema can be prepared.
+
+**They do move the schema's own digest.** `SCHEMA_SHA256` is taken over the whole schema,
+attributes included, so adding or removing one `@no_share` changes it, as any schema edit
+does, with identical SQL. An existing embedded store built before the edit is refused by
+`bootstrap`, and `bootstrap_or_reset` **empties it**. Servers log a schema mismatch for clients
+built earlier. The op contract digests that signed clients use do not move.
 
 ```cstack
 type Row {
@@ -639,8 +645,11 @@ procedure rows(): Row[]
 | a `model` | `@@no_share` |
 
 They are refused on a `view` or `auth` field, on a `query`, as `@@` on anything but a model, with
-arguments, and beside `@server_only` (such a field is on no wire). Writing one changes the shape
-digest, never the op contract digest, so clients locked to a contract are not cut off. A field of a
+arguments, and beside `@server_only` (such a field is on no wire). It is also refused on a
+`@computed` field, for now: a computed value is sent like any other and its size can show whether
+two values are equal, so it should not be left out by accident; put `@@no_share` on the model, or
+`@no_share` on the procedure, to cover it. Writing one changes the shape digest and the
+schema's digest, never the op contract digest, so clients locked to a contract are not cut off. A field of a
 `type` that no operation uses, and a model with a composite key, have no shape yet, so the
 attribute shows nowhere there. `@share` and `@@share` are refused for now.
 
