@@ -1,6 +1,6 @@
 ---
 title: Validators
-description: Runtime validation attributes for Create/Update inputs — `@length`, `@range`, `@email`, `@regex`, `@uri`, `@iso4217`.
+description: Runtime validation attributes for Create/Update inputs and procedure arguments — `@length`, `@items`, `@range`, `@email`, `@regex`, `@uri`, `@iso4217`.
 ---
 
 # Validators
@@ -15,6 +15,7 @@ every Create or Update input.
 | Attribute   | Applies to         | Behaviour                                                  |
 |-------------|--------------------|------------------------------------------------------------|
 | `@length`   | `String`, `Bytes`  | Rejects shorter than `min` or longer than `max`            |
+| `@items`    | list fields (`T[]`) | Rejects a list with more than `max` items                  |
 | `@range`    | `Int`, `Decimal`   | Rejects below `min` or above `max` (inclusive)             |
 | `@email`    | `String`           | Pragmatic shape check — single `@`, non-empty local/domain |
 | `@regex`    | `String`           | Pattern compiled once, matched on every input              |
@@ -54,6 +55,51 @@ This is a deliberate choice: validation errors land in 4xx logs the same
 way 4xx responses do, and banks treat 4xx logs as searchable indefinitely.
 Echoing the user-supplied value into the message would leak PII into log
 storage that doesn't enforce the same retention rules as the database.
+
+## `@items`: how many items a list may hold
+
+`@items(max: n)` limits the number of items in a list field: a list column of
+a model (a Postgres array, `labels String[]`) or a list field of a `type` that
+a procedure takes as an argument. `n` is a whole number from 1 up; exactly `n`
+items pass and `n + 1` is rejected, with the same `422` and the same message
+shape as a text that is too long, naming the field by its path in the request:
+
+```cstack
+type Line {
+  sku   String @length(min: 1)
+  notes String[] @items(max: 2)
+}
+
+type Basket {
+  lines Line[] @items(max: 200)
+}
+
+procedure placeOrder(args: Basket): Receipt
+  @allow(auth() != null)
+```
+
+```http
+HTTP/1.1 422 Unprocessable Entity
+
+field 'args.lines[1].notes' item count 3 exceeds maximum 2
+```
+
+It runs where the other validators run, before `@allow`, over REST, RPC and
+MCP alike, for a list at any depth (a list inside an item of another list is
+named by its full path). The list is counted before any of its items is
+checked, so an over-long list is refused without validating its items.
+
+Only `max` exists. `@items(min: 1)`, `@items(max: 0)`, a negative or fractional
+number, a number past `4294967295`, a repeated `max` or a second `@items` on the
+same field are refused by `cratestack check`, as is `@items` on a field that is
+not a list or on a to-many relation. `@length` counts the characters of a
+`String` (or the bytes of a `Bytes`) and is refused on a list with a message
+that points here. A list with no `@items` has no limit, as before, and an
+omitted list on an update is not checked. `@items` has no SQL form, so it is
+not eligible for `@db_enforce`, and the generated MCP tool schemas do not carry
+it as `maxItems`.
+
+*(Unreleased; it ships with the next release.)*
 
 ## `@range` on Decimal
 
@@ -119,7 +165,7 @@ model Member {
 }
 ```
 
-Eligible validators: `@range`, `@length`, `@iso4217`. Non-eligible: `@email`, `@uri`, `@regex`. Applying `@db_enforce` to a non-eligible validator is currently silently skipped by the migration converter, not a parse-time error (a stricter parser-level check that promotes this to a build-time error may come later).
+Eligible validators: `@range`, `@length`, `@iso4217`. Non-eligible: `@email`, `@uri`, `@regex`, `@items`. Applying `@db_enforce` to a non-eligible validator is currently silently skipped by the migration converter, not a parse-time error (a stricter parser-level check that promotes this to a build-time error may come later).
 
 When set, the migration generator ([ADR 0004](../internals/schema-diff-adr#validator-promotion)) emits a `CHECK` constraint with a predictable name (`<table>_<field>_<validator>_check`) alongside the column. A `CHECK` on a table that the same migration creates is `safe`, because that table has no rows yet *(Since 0.16.0, [cratestack#1129](https://github.com/cratestack/cratestack/issues/1129).)* Once a table exists, validator changes flow through the diff engine:
 
