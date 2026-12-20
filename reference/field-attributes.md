@@ -652,7 +652,19 @@ two values are equal, so it should not be left out by accident; put `@@no_share`
 `@no_share` on the procedure, to cover it. Writing one changes the shape digest and the
 schema's digest, never the op contract digest, so clients locked to a contract are not cut off. A field of a
 `type` that no operation uses, and a model with a composite key, have no shape yet, so the
-attribute shows nowhere there. `@share` and `@@share` are refused for now.
+attribute shows nowhere there.
+
+### `@share` and `@@share`
+
+*(Unreleased.)* The other answer. `@share` stands on a procedure (also a mutation or a
+subscription procedure) and `@@share` on a model; it is not a field attribute. It says that
+equal values may show in an answer: the right choice when every row belongs to the caller and
+nobody else can choose a value in them. Like `@no_share` it is accepted in every schema and
+has no effect on any request until packed is served; it changes no byte of a body, no check
+and no op contract digest, and it moves the schema's own digest (`SCHEMA_SHA256`) as any edit
+does. In a schema that switches packed on with `transport rpc packed`, every operation whose
+answer holds a list has to say `@share` or `@no_share`; see
+[the transport line](../guides/rpc-transport#the-transport-line-and-its-options).
 
 ## Composition
 
