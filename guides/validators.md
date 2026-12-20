@@ -114,12 +114,19 @@ does on such a text field. `@items` has no SQL form, so it is not eligible for
 `@db_enforce`, and the generated MCP tool schemas do not carry it as
 `maxItems`.
 
+**Adding `@items` moves the schema's own digest**, as any change of the schema
+does (`SCHEMA_SHA256` is taken over the whole schema, attributes included); the
+per-op contract digests that signed clients use do not move. So an existing
+embedded store built before the edit is refused by `bootstrap`, and
+`bootstrap_or_reset` **empties it**. Servers log a schema mismatch for clients
+built earlier. The tables themselves are unchanged.
+
 ::: warning Breaking: `@length` on a list field
 Until now `cratestack check` accepted `@length` on a model's `String[]` field, where it
 enforced nothing (a server crate failed to compile; a client crate built). It is refused
 now, with a message that names `@items`. Replace `@length(max: n)` on a list with
-`@items(max: n)`; to limit each text inside a list, declare a `type` whose field carries
-`@length` and take a list of that `type`.
+`@items(max: n)`. A model field has no way to limit each text in its list; in a
+`type` or an argument, take a list of a `type` whose text carries `@length`.
 :::
 
 *(Unreleased; it ships with the next release.)*
