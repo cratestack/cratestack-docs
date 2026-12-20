@@ -617,7 +617,8 @@ transport rpc packed cbor_only
 `Page<T>`, any answer with a list of structs inside, a model's `list`, and its `get` and
 `subscribe` when a to-many relation can be included. Where a list stands is read from the wire shape of the answer (`cratestack contract shape`
 prints it), a `@computed` field's included, and a list of plain values inside an answer does
-not count. `cratestack check` names every operation
+not count. A model with a composite key has no packed shape yet and is answered in the other encodings
+only; `check` asks it to answer all the same, and says why. `cratestack check` names every operation
 that has not answered, in one run; there is no default and no list of exceptions. Without
 `packed` nothing is asked. `@no_share` is the answer when you are not sure; `@share` where
 every row belongs to the caller and nobody else can choose a value in them. See
