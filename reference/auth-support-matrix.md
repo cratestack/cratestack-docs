@@ -112,7 +112,7 @@ The line ends at the closing `)`, apart from a trailing `// comment`, which is d
 anything reads the attribute (`//` inside a string literal is not a comment).
 
 A procedure accepts only `@allow`, `@deny`, `@authorize`, `@api_version`, `@status`,
-`@deprecated`, `@stream`, `@no_idempotency`, `@no_rate_limit`, `@isolation`, `@mcp`, (since 0.17.1) `@authn` and (since 0.19.7) `@device_auth`; a query
+`@deprecated`, `@stream`, `@no_idempotency`, `@no_rate_limit`, `@no_share` *(unreleased)*, `@isolation`, `@mcp`, (since 0.17.1) `@authn` and (since 0.19.7) `@device_auth`; a query
 only `@@sql`, `@allow` and `@deny`. Any other name, case or typo is refused with a suggestion, and
 so are whitespace before `(`, anything after the closing `)`, a missing argument list where one
 is required, and an argument list on `@no_idempotency` or `@no_rate_limit`. `@stream` takes no

@@ -76,7 +76,7 @@ Procedure-level `@allow` / `@deny` policies never depended on a database connect
 
 *(Since 0.14.1.)* Procedure attributes are a closed list, each in one exact spelling
 (`@allow`, `@deny`, `@authorize`, `@api_version`, `@status`, `@deprecated`, `@stream`,
-`@no_idempotency`, `@no_rate_limit`, `@isolation`, `@mcp`), and they are the lines under the
+`@no_idempotency`, `@no_rate_limit`, `@no_share` *(unreleased)*, `@isolation`, `@mcp`), and they are the lines under the
 signature up to the first blank line. Through 0.14.0 a misspelled or oddly spaced `@deny` was
 skipped without an error. `@isolation` is refused on a `provider = "none"` schema, since there is
 no transaction to isolate. See
