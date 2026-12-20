@@ -155,6 +155,7 @@ const internals: DefaultTheme.SidebarItem[] = [
       { text: "ADR 0023: Multi-file Schemas", link: "/internals/multi-file-schemas-adr" },
       { text: "ADR 0025: Host Wire Seams for the Rust Client", link: "/internals/host-wire-seams-adr" },
       { text: "ADR 0026: Domain Errors", link: "/internals/domain-errors-adr" },
+      { text: "ADR 0027: Packed Bodies", link: "/internals/packed-wire-format-adr" },
     ],
   },
   {
