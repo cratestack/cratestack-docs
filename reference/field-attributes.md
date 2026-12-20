@@ -606,6 +606,44 @@ datasource, with both widths, beside `@version`, and with a `@default` outside t
 `@range` is checked against the width. The full behaviour (wire errors, migrations, introspection,
 clients) is under [16- and 32-bit `Int`](./scalars#16-and-32-bit-int).
 
+## `@no_share` and `@@no_share`
+
+*(Unreleased; ships with the next release.)* `@no_share` marks a field, a relation or a
+procedure's whole answer, and `@@no_share` marks every field and relation of a model. They
+change the **wire shape** that `cratestack contract shape` prints (an `apart` node) and
+nothing else. **They have no effect on any body until packed bodies are served**
+([ADR 0027](../internals/packed-wire-format-adr)): no byte that a server sends or reads
+today changes, and no check, policy or validator runs differently. They are accepted now so
+that a schema can be prepared.
+
+```cstack
+type Row {
+  id   Int
+  mail String @no_share
+}
+
+model Member {
+  id   Int @id
+  name String
+  @@no_share
+}
+
+procedure rows(): Row[]
+  @no_share
+```
+
+| Where | Written |
+| --- | --- |
+| a field or relation of a `model`, a `type` or a `mixin` | `@no_share` |
+| a `procedure`, `mutation procedure` or `subscription procedure`, with or without a list in its answer | `@no_share` |
+| a `model` | `@@no_share` |
+
+They are refused on a `view` or `auth` field, on a `query`, as `@@` on anything but a model, with
+arguments, and beside `@server_only` (such a field is on no wire). Writing one changes the shape
+digest, never the op contract digest, so clients locked to a contract are not cut off. A field of a
+`type` that no operation uses, and a model with a composite key, have no shape yet, so the
+attribute shows nowhere there. `@share` and `@@share` are refused for now.
+
 ## Composition
 
 Multiple attributes on one field are space-separated and additive:
@@ -664,7 +702,7 @@ anything reads the attribute. `//` inside a string literal (`"http://…"`, SQL 
 ### Attributes that take no arguments
 
 `@server_only`, `@readonly`, `@version`, `@pii`, `@sensitive`, `@db_enforce`, `@email`, `@uri`,
-`@iso4217` and `@unique` are written bare (`@id(...)` is refused since 0.14.0). An argument list or stray punctuation
+`@iso4217`, `@no_share` and `@unique` are written bare (`@id(...)` is refused since 0.14.0). An argument list or stray punctuation
 (`@readonly()`, `@server_only(true)`, `@version()`, `@readonly,`) is refused: through 0.14.0,
 `@readonly()` left the field settable through the generated create input and `@version()` left
 the model without a version field. Two attributes need a space between them:
@@ -690,7 +728,7 @@ Only models and views take `@@` attributes, each from its own list, spelled exac
 argument list exactly when the name takes one and nothing after the closing `)`:
 
 - **model:** `@@allow`, `@@deny`, `@@emit`, `@@paged`, `@@audit`, `@@soft_delete`, `@@retain`,
-  `@@subscribe`, `@@id`, `@@unique`, `@@index`, `@@internal`, `@@rename`, `@@map` *(since 0.20.1, [cratestack#1375](https://github.com/cratestack/cratestack/issues/1375))* (and `@@mcp`)
+  `@@subscribe`, `@@id`, `@@unique`, `@@index`, `@@internal`, `@@rename`, `@@no_share` *(unreleased)*, `@@map` *(since 0.20.1, [cratestack#1375](https://github.com/cratestack/cratestack/issues/1375))* (and `@@mcp`)
 - **view:** see [Views](./views#parse-time-validation-summary)
 
 Any other `@@` name is refused, with a suggestion when one is close: a typo, `@@check(…)` (never
