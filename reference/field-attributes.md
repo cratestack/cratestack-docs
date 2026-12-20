@@ -507,6 +507,7 @@ toward silently leaving a stale one in place.
 | Attribute              | Applies to        | Behaviour                                                  |
 |------------------------|-------------------|------------------------------------------------------------|
 | `@length(min, max)`    | `String`, `Bytes` | Inclusive length check.                                    |
+| `@items(max)`          | list fields (`T[]`) | At most `max` items (`max` is 1 or more; no `min`). |
 | `@range(min, max)`     | `Int`, `Decimal`  | Inclusive numeric range. Integer bounds promote to Decimal. |
 | `@email`               | `String`          | Pragmatic email shape check.                               |
 | `@regex(pattern)`      | `String`          | Pattern compiled at macro time. A string literal: write `"\\+"` for the regex `\+`. |
@@ -670,7 +671,7 @@ model Transfer {
 The macro applies them in this evaluation order:
 
 1. exclusion from inputs (`@id`, `@readonly`, `@server_only`, `@version`, `@default(...)`)
-2. validation on whatever survives (`@length`, `@range`, `@regex`, `@email`, `@uri`, `@iso4217`)
+2. validation on whatever survives (`@length`, `@items`, `@range`, `@regex`, `@email`, `@uri`, `@iso4217`)
 3. policy evaluation (model-level `@@allow` / `@@deny`)
 4. SQL execution
 5. response projection (server_only stripped here)
