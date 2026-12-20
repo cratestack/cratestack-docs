@@ -615,14 +615,16 @@ transport rpc packed cbor_only
 **With `packed`, every operation whose answer holds a list says `@share` or `@no_share`**
 (`@@share` or `@@no_share` on a model): a procedure that returns `T[]`, a `@stream`, a
 `Page<T>`, any answer with a list of structs inside, a model's `list`, and its `get` and
-`subscribe` when a to-many relation can be included. `cratestack check` names every operation
+`subscribe` when a to-many relation can be included. Where a list stands is read from the wire shape of the answer (`cratestack contract shape`
+prints it), a `@computed` field's included, and a list of plain values inside an answer does
+not count. `cratestack check` names every operation
 that has not answered, in one run; there is no default and no list of exceptions. Without
 `packed` nothing is asked. `@no_share` is the answer when you are not sure; `@share` where
 every row belongs to the caller and nobody else can choose a value in them. See
 [the attributes](../reference/field-attributes#share-and-share).
 
-**This version does not serve packed.** `cratestack check`, `contract shape` and the other
-tools that only read a schema know the switch; the `include_*_schema!` macros and the client
+**This version does not serve packed.** `cratestack check`, `contract`, `diff`, `print-ir`, `migrate` and
+`studio` read a schema with the switch and go on working; the `include_*_schema!` macros and the client
 and mock generators refuse a schema that has it, with the sentence "packed is not served by
 this version yet". Remove the word to build.
 
