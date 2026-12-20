@@ -652,7 +652,20 @@ two values are equal, so it should not be left out by accident; put `@@no_share`
 `@no_share` on the procedure, to cover it. Writing one changes the shape digest and the
 schema's digest, never the op contract digest, so clients locked to a contract are not cut off. A field of a
 `type` that no operation uses, and a model with a composite key, have no shape yet, so the
-attribute shows nowhere there. `@share` and `@@share` are refused for now.
+attribute shows nowhere there.
+
+### `@share` and `@@share`
+
+*(Unreleased.)* The other answer. `@share` stands on a procedure (also a mutation or a
+subscription procedure) and `@@share` on a model; it is not a field attribute. It says that
+equal values may show in an answer: the right choice when every row belongs to the caller and
+nobody else can choose a value in them. Like `@no_share` it is accepted in every schema and
+has no effect on any request until packed is served; it changes no byte of a body, no check
+and no op contract digest, and it moves the schema's own digest (`SCHEMA_SHA256`) as any edit
+does. Both on one operation is an error, with or without the switch. A field's `@no_share` wins
+over its model's `@@share`: the shape keeps that field apart. In a schema that switches packed
+on with `transport rpc packed`, every operation whose answer holds a list has to say `@share` or `@no_share`; see
+[the transport line](../guides/rpc-transport#the-transport-line-and-its-options).
 
 ## Composition
 
@@ -712,7 +725,7 @@ anything reads the attribute. `//` inside a string literal (`"http://…"`, SQL 
 ### Attributes that take no arguments
 
 `@server_only`, `@readonly`, `@version`, `@pii`, `@sensitive`, `@db_enforce`, `@email`, `@uri`,
-`@iso4217`, `@no_share` and `@unique` are written bare (`@id(...)` is refused since 0.14.0). An argument list or stray punctuation
+`@iso4217`, `@no_share`, `@share` and `@unique` are written bare (`@id(...)` is refused since 0.14.0). An argument list or stray punctuation
 (`@readonly()`, `@server_only(true)`, `@version()`, `@readonly,`) is refused: through 0.14.0,
 `@readonly()` left the field settable through the generated create input and `@version()` left
 the model without a version field. Two attributes need a space between them:
@@ -738,7 +751,7 @@ Only models and views take `@@` attributes, each from its own list, spelled exac
 argument list exactly when the name takes one and nothing after the closing `)`:
 
 - **model:** `@@allow`, `@@deny`, `@@emit`, `@@paged`, `@@audit`, `@@soft_delete`, `@@retain`,
-  `@@subscribe`, `@@id`, `@@unique`, `@@index`, `@@internal`, `@@rename`, `@@no_share` *(unreleased)*, `@@map` *(since 0.20.1, [cratestack#1375](https://github.com/cratestack/cratestack/issues/1375))* (and `@@mcp`)
+  `@@subscribe`, `@@id`, `@@unique`, `@@index`, `@@internal`, `@@rename`, `@@no_share` and `@@share` *(unreleased)*, `@@map` *(since 0.20.1, [cratestack#1375](https://github.com/cratestack/cratestack/issues/1375))* (and `@@mcp`)
 - **view:** see [Views](./views#parse-time-validation-summary)
 
 Any other `@@` name is refused, with a suggestion when one is close: a typo, `@@check(…)` (never

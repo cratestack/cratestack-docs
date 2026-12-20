@@ -600,6 +600,35 @@ Semantics worth knowing before you reach for it:
 
 **This is unrelated to the server-side ORM batch primitives in [Batches](./batches)** (`batch_get`/`batch_create`/`batch_update`/`batch_delete`/`batch_upsert`). Both are called "batch" and both end up as one round trip, but they solve different problems at different layers: `createBatchLink` is client-side RPC-call coalescing — turning N small HTTP requests the *caller* issued into one `/rpc/batch` request, transparently, with no change to caller code. The ORM batch primitives are a server-side API a handler calls deliberately, taking an array of rows and processing them with per-item success/failure. Don't conflate the two — a call through `createBatchLink` still dispatches to whatever the schema's routes do per op; it doesn't imply the handler on the other end is using `batch_create` internally.
 
+## The transport line and its options
+
+*(Unreleased.)* The `transport` line takes options after the style, in any order, each once:
+
+```cstack
+transport rpc packed cbor_only
+```
+
+- `cbor_only` (`rpc` only): JSON goes; CBOR stays.
+- `packed` (`rpc` or `rest`): the service switches packed on. It stands in the main schema file
+  only, like the rest of the line: an included file or a part cannot switch it on.
+
+**With `packed`, every operation whose answer holds a list says `@share` or `@no_share`**
+(`@@share` or `@@no_share` on a model): a procedure that returns `T[]`, a `@stream`, a
+`Page<T>`, any answer with a list of structs inside, a model's `list`, and its `get` and
+`subscribe` when a to-many relation can be included. Where a list stands is read from the wire shape of the answer (`cratestack contract shape`
+prints it), a `@computed` field's included, and a list of plain values inside an answer does
+not count. A model with a composite key has no packed shape yet and is answered in the other encodings
+only; `check` asks it to answer all the same, and says why. `cratestack check` names every operation
+that has not answered, in one run; there is no default and no list of exceptions. Without
+`packed` nothing is asked. `@no_share` is the answer when you are not sure; `@share` where
+every row belongs to the caller and nobody else can choose a value in them. See
+[the attributes](../reference/field-attributes#share-and-share).
+
+**This version does not serve packed.** `cratestack check`, `contract`, `diff`, `print-ir`, `migrate` and
+`studio` read a schema with the switch and go on working; the `include_*_schema!` macros and the client
+and mock generators refuse a schema that has it, with the sentence "packed is not served by
+this version yet". Remove the word to build.
+
 ## When to pick RPC
 
 | You want | Pick |

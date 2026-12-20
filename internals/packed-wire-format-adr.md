@@ -105,8 +105,8 @@ In the main repository, unreleased:
 
 Not there yet:
 
-- the switch in the schema. This page does not decide how it is written;
-- `@share` in the parser, and the check that asks for `@share` or `@no_share`. (`@no_share` is in the parser. It has no effect on any body until packed bodies are served);
+- serving: the switch is `transport rpc packed` (or `transport rest packed`). The parser and `cratestack check` know it, and the macros and generators refuse a schema that has it until a server sends packed bodies;
+- the effect of `@share` and `@no_share` on a body. Both are in the parser, and `cratestack check` asks for one of them from every operation that answers a list, in a schema that switches packed on. Neither has any effect until packed bodies are served;
 - the default of 65,536. The codec still allows 1,048,576 values for a request, and has no number for a batch;
 - a shape for a model with a composite key (`@@id([a, b])`);
 - an answer on `@no_share` for a `@computed` field. The parser refuses `@no_share` there for now. A computed value is sent like any other, and its size can show whether two values are equal, so the question is open; `@@no_share` on the model, or `@no_share` on the procedure, covers it;
