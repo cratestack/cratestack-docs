@@ -624,10 +624,32 @@ that has not answered, in one run; there is no default and no list of exceptions
 every row belongs to the caller and nobody else can choose a value in them. See
 [the attributes](../reference/field-attributes#share-and-share).
 
-**This version does not serve packed.** `cratestack check`, `contract`, `diff`, `print-ir`, `migrate` and
-`studio` read a schema with the switch and go on working; the `include_*_schema!` macros and the client
-and mock generators refuse a schema that has it, with the sentence "packed is not served by
-this version yet". Remove the word to build.
+**What `packed` serves** *(since 0.26.0)*. The generated router serves one more media type,
+`application/vnd.cratestack.packed`, beside everything it served before. A packed body holds values by
+position, with no field names and no type marks; `Cratestack-Contract` names the shape that says which value
+stands where. Handlers, policies, validators and idempotency run as before, and there is nothing to switch on
+in code.
+
+The generated Rust client asks for it with `with_packed`:
+
+```rust
+use cratestack::client_rust::CompactStart;
+
+let client = cratestack_schema::client::Client::with_packed(runtime, CompactStart::Always);
+```
+
+- With `CompactStart::Always` the first request goes out packed already. A server that does not serve packed
+  answers it with `415`, so release the servers first.
+- A list that the client reads item by item arrives as one packed body, through the same method.
+- **Not packed:** a `@stream`, a subscription, `/rpc/batch`, a sealed call, an error, and an operation without
+  a wire shape. They use compact keys or named CBOR as before.
+- The Dart and TypeScript generators accept the schema and write the same client as without the word.
+- With a contract lock, run `cratestack contract lock` again after you add the word: the lock then keeps the
+  shape of each operation too, and older packed clients go on working.
+
+A refused packed request answers in CBOR: `400` for a missing or malformed `Cratestack-Contract` or body, `426` for a
+shape the server does not know, `415` for an operation without a packed form, `406` when nothing in `Accept` can be
+served, `413` for a body over the limit, and `422` for a value the contract does not allow.
 
 ## When to pick RPC
 
