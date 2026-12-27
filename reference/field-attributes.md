@@ -612,10 +612,10 @@ clients) is under [16- and 32-bit `Int`](./scalars#16-and-32-bit-int).
 *(Unreleased; ships with the next release.)* `@no_share` marks a field, a relation or a
 procedure's whole answer, and `@@no_share` marks every field and relation of a model. They
 show in the shape that `cratestack contract shape` prints (an `apart` node).
-**They have no effect on any body until packed bodies are served**
-([ADR 0027](../internals/packed-wire-format-adr)): no byte that a server sends or reads
-today changes, and no check, policy or validator runs differently. They are accepted now so
-that a schema can be prepared.
+They matter in [packed bodies](../guides/rpc-transport)
+([ADR 0027](../internals/packed-wire-format-adr)): a packed answer writes equal rows once and
+points at them, and what these attributes mark is always written in full. No other body changes,
+and no check, policy or validator runs differently.
 
 **They do move the schema's own digest.** `SCHEMA_SHA256` is taken over the whole schema,
 attributes included, so adding or removing one `@no_share` changes it, as any schema edit
@@ -660,7 +660,7 @@ attribute shows nowhere there.
 subscription procedure) and `@@share` on a model; it is not a field attribute. It says that
 equal values may show in an answer: the right choice when every row belongs to the caller and
 nobody else can choose a value in them. Like `@no_share` it is accepted in every schema and
-has no effect on any request until packed is served; it changes no byte of a body, no check
+changes no byte of a body, no check
 and no op contract digest, and it moves the schema's own digest (`SCHEMA_SHA256`) as any edit
 does. Both on one operation is an error, with or without the switch. A field's `@no_share` wins
 over its model's `@@share`: the shape keeps that field apart. In a schema that switches packed
